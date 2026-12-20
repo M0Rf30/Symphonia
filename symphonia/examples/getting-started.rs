@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+// Example code: errors abort the example.
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error;
 use symphonia::core::formats::FormatOptions;
@@ -30,7 +32,7 @@ fn main() {
         .probe(&hint, mss, fmt_opts, meta_opts)
         .expect("unsupported format");
 
-    // Find the first audio track with a known (decodeable) codec.
+    // Find the first audio track with a known (decodable) codec.
     let track = format.default_track(TrackType::Audio).expect("no audio track");
 
     // Use the default options for the decoder.
