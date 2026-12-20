@@ -9,12 +9,25 @@ ADPCM audio decoders for Project Symphonia.
 
 ## Support
 
-The following ADPCM encodings are supported:
+| Encoding          | Bits per sample        | Channels         |
+|-------------------|------------------------|------------------|
+| Microsoft ADPCM   | 4                      | mono to 6        |
+| IMA ADPCM (WAV)   | 2, 3, 4, 5             | mono to 8        |
+| IMA ADPCM (QT)    | 4                      | mono, stereo     |
+| IMA ADPCM (Duck DK3, DK4, Xbox, Westwood, Dialogic OKI) | 4 | mono, stereo (DK3: stereo) |
+| Yamaha ADPCM      | 4                      | mono to 8        |
+| Creative ADPCM    | 4                      | mono to 8        |
+| SWF ADPCM (Flash) | 2, 3, 4, 5             | mono, stereo     |
+| CRI ADX           | 4                      | mono to 6        |
+| Sound Blaster Pro ADPCM | 2, 2.6, 4        | mono             |
+| 8SVX Fibonacci and exponential delta | 4   | mono, stereo     |
+| G.722             | 6, 7, 8 (per codeword) | mono to 8        |
+| G.726 (BE and LE) | 2, 3, 4, 5             | mono to 8        |
 
-* Microsoft ADPCM
-* ADPCM IMA WAV
-
-Only 4 bits per sample and only mono and stereo channels are supported.
+FFmpeg decodes G.722, G.726, Yamaha, Creative and OKI ADPCM for at most 2 channels (G.722 and
+G.726: 1). More channels are decoded as sample interleaved: the codes of the channels alternate,
+and every channel decodes exactly like the mono stream of its own codes. Microsoft ADPCM with
+more than 2 channels stores every channel as an independent mono block, as FFmpeg does.
 
 ## License
 
@@ -22,4 +35,4 @@ Symphonia is provided under the MPL v2.0 license. Please refer to the LICENSE fi
 
 ## Contributing
 
-Symphonia is a free and open-source project that welcomes contributions! To get started, please read our [Contribution Guidelines](https://github.com/pdeljanov/Symphonia/blob/main/CONTRIBUTING.md).
+Symphonia is a free and open-source project that welcomes contributions! To get started, please read our [Contribution Guidelines](https://github.com/M0Rf30/Symphonia/blob/rmpd-next/CONTRIBUTING.md).
