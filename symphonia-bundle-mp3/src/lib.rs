@@ -17,6 +17,7 @@
 // Shared modules.
 mod common;
 mod header;
+mod trailer;
 
 // Demuxer module.
 mod demuxer;
@@ -38,15 +39,11 @@ mod layer1;
 mod layer2;
 #[cfg(feature = "mp3")]
 mod layer3;
+#[cfg(feature = "mp3pro")]
+mod mp3pro;
 
 #[cfg(any(feature = "mp1", feature = "mp2", feature = "mp3"))]
 pub use decoder::MpaDecoder;
 pub use demuxer::MpaReader;
-
-// For SemVer compatibility in v0.5.x series.
-#[deprecated = "use `symphonia_bundle_mp3::MpaDecoder` instead"]
-#[cfg(any(feature = "mp1", feature = "mp2", feature = "mp3"))]
-pub type Mp3Decoder = MpaDecoder;
-
-#[deprecated = "use `symphonia_bundle_mp3::MpaReader` instead"]
-pub type Mp3Reader<'s> = MpaReader<'s>;
+#[cfg(feature = "mp3pro")]
+pub use mp3pro::Mp3ProDecoder;

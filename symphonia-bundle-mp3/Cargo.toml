@@ -13,15 +13,21 @@ rust-version.workspace = true
 version.workspace = true
 
 [features]
-default = ["mp1", "mp2", "mp3"]
+default = ["mp1", "mp2", "mp3", "mp3pro"]
 mp1 = []
 mp2 = []
 mp3 = []
+mp3pro = ["mp3"]
 
 [dependencies]
 log = { workspace = true }
 lazy_static = { workspace = true }
-symphonia-core = { version = "0.6.1", path = "../symphonia-core" }
+symphonia-core = { workspace = true }
+symphonia-common = { workspace = true }
+symphonia-metadata = { workspace = true, features = ["id3v2"] }
+
+[dev-dependencies]
+symphonia-testutil = { workspace = true }
 
 [lints]
 workspace = true

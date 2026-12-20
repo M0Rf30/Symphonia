@@ -12,6 +12,11 @@ use crate::common::{ChannelMode, FrameHeader};
 
 use super::{FrameData, Granule, GranuleChannel, common::*};
 
+/// The largest intensity position of an MPEG2/2.5 intensity stereo channel scale factor band,
+/// indexed by the band's scale factor bit length (slen). It is the all-ones value of slen bits,
+/// except for slen 0, whose band can only carry position 0.
+const MPEG2_IS_POS_MAX: [u8; 6] = [1, 1, 3, 7, 15, 31];
+
 /// Pairs of bit lengths for MPEG version 1 scale factors. For MPEG version 1, there are two
 /// possible bit lengths for scale factors: slen1 and slen2. The first N of bands have scale factors
 /// of bit length slen1, while the remaining bands have length slen2. The value of the switch point,
@@ -107,7 +112,8 @@ fn read_granule_channel_side_info<B: ReadBitsLtr>(
         if header.is_mpeg2p5() {
             // For MPEG2.5, the number of scale-factor bands in region0 depends on the block type.
             // The standard indicates these values as 1 less than the actual value, therefore 1 is
-            // added here to both values.
+            // added here to both values. This follows mpg123 (layer3.c), which also gives 72 and
+            // 108 at 8 kHz, where the bands are twice as wide.
             let region0_count = match channel.block_type {
                 BlockType::Short { is_mixed: false } => 5 + 1,
                 _ => 7 + 1,
@@ -129,9 +135,7 @@ fn read_granule_channel_side_info<B: ReadBitsLtr>(
             // for region0. These bands are also always  [4, 4, 4, 4, 4, 4, 4, 4, 4, ...] regardless
             // of sample and thus sum to 36 samples.
             //
-            // In all cases, the region0_count is 36.
-            //
-            // TODO: This is not accurate for MPEG2.5 at 8kHz.
+            // In all cases, the region0_count is 36. MPEG2.5, including 8 kHz, is handled above.
             channel.region1_start = 36;
         }
         // If MPEG version 2 AND the block type is not Short...
@@ -417,6 +421,12 @@ pub(super) fn read_scale_factors_mpeg2<B: ReadBitsLtr>(
                 *sf = bs.read_bits_leq32(slen)? as u8;
             }
             bits_read += slen * n_sfb as u32;
+        }
+
+        // The all-ones value of the band's scale factor length is the largest intensity position
+        // the band can carry. mp3PRO treats it as the invalid intensity position.
+        if is_intensity_stereo {
+            channel.is_pos_max[start..start + n_sfb].fill(MPEG2_IS_POS_MAX[slen as usize]);
         }
 
         start += n_sfb;

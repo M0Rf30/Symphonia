@@ -8,8 +8,9 @@
 use std::fmt;
 
 use symphonia_core::audio::{AudioBuffer, AudioMut};
+use symphonia_core::checksum::Crc16Ansi;
 use symphonia_core::errors::{Error, Result, decode_error};
-use symphonia_core::io::{BitReaderLtr, BufReader, ReadBitsLtr, ReadBytes};
+use symphonia_core::io::{BitReaderLtr, BufReader, Monitor, ReadBitsLtr, ReadBytes};
 
 mod bitstream;
 mod codebooks;
@@ -18,47 +19,53 @@ mod hybrid_synthesis;
 mod requantize;
 mod stereo;
 
+pub use stereo::IntensityMode;
+
 use crate::{common::*, synthesis};
 
 use common::BlockType;
 
-use log::warn;
+use log::{debug, warn};
 
-/// `BitResevoir` implements the bit resevoir mechanism for main_data. Since frames have a
+/// `BitReservoir` implements the bit reservoir mechanism for main_data. Since frames have a
 /// deterministic length based on the bit-rate, low-complexity portions of the audio may not need
-/// every byte allocated to the frame. The bit resevoir mechanism allows these unused portions of
+/// every byte allocated to the frame. The bit reservoir mechanism allows these unused portions of
 /// frames to be used by future frames.
-pub struct BitResevoir {
+pub struct BitReservoir {
     buf: Box<[u8]>,
     len: usize,
     consumed: usize,
+    /// The number of bytes of main data buffered since the reservoir was created. Frames that
+    /// reuse more main data than that, reuse data of frames that were not decoded (e.g., the
+    /// decoding started in the middle of the stream after a seek).
+    buffered: usize,
 }
 
-impl BitResevoir {
+impl BitReservoir {
     pub fn new() -> Self {
-        BitResevoir { buf: vec![0u8; 2048].into_boxed_slice(), len: 0, consumed: 0 }
+        BitReservoir { buf: vec![0u8; 2048].into_boxed_slice(), len: 0, consumed: 0, buffered: 0 }
     }
 
     pub fn fill(&mut self, pkt_main_data: &[u8], main_data_begin: usize) -> Result<u32> {
         let main_data_len = pkt_main_data.len();
 
         // The value `main_data_begin` indicates the number of bytes from the previous frame(s) to
-        // reuse. It must always be less than or equal to maximum amount of bytes the resevoir can
-        // hold taking into account the additional data being added to the resevoir.
+        // reuse. It must always be less than or equal to maximum amount of bytes the reservoir can
+        // hold taking into account the additional data being added to the reservoir.
         let main_data_end = main_data_begin + main_data_len;
 
         if main_data_end > self.buf.len() {
-            return decode_error("mpa: invalid main_data length, will exceed resevoir buffer");
+            return decode_error("mpa: invalid main_data length, will exceed reservoir buffer");
         }
 
         let unread = self.len - self.consumed;
 
-        // If the offset is less-than or equal to the amount of unread data in the resevoir, shift
-        // the re-used bytes to the beginning of the resevoir, then copy the main data of the
-        // current packet into the resevoir.
+        // If the offset is less-than or equal to the amount of unread data in the reservoir, shift
+        // the re-used bytes to the beginning of the reservoir, then copy the main data of the
+        // current packet into the reservoir.
         let underflow = if main_data_begin <= unread {
             // Shift all the re-used bytes as indicated by main_data_begin to the front of the
-            // resevoir.
+            // reservoir.
             self.buf.copy_within(self.len - main_data_begin..self.len, 0);
 
             // Copy the new main data from the packet buffer after the re-used bytes.
@@ -68,14 +75,14 @@ impl BitResevoir {
             0
         }
         else {
-            // Shift all the unread bytes to the front of the resevoir. Since this is an underflow
+            // Shift all the unread bytes to the front of the reservoir. Since this is an underflow
             // condition, all unread bytes will be unconditionally reused.
             self.buf.copy_within(self.len - unread..self.len, 0);
 
-            // If the offset is greater than the amount of data in the resevoir, then the stream is
+            // If the offset is greater than the amount of data in the reservoir, then the stream is
             // malformed. This can occur if the decoder is starting in the middle of a stream. This
             // is particularly common with online radio streams. In this case, copy the main data
-            // of the current packet into the resevoir, then return the number of bytes that are
+            // of the current packet into the reservoir, then return the number of bytes that are
             // missing.
             self.buf[unread..unread + main_data_len].copy_from_slice(pkt_main_data);
             self.len = unread + main_data_len;
@@ -83,12 +90,25 @@ impl BitResevoir {
             // The number of bytes that will be missing.
             let underflow = (main_data_begin - unread) as u32;
 
-            warn!("mpa: invalid main_data_begin, underflow by {underflow} bytes");
+            // If the frame reuses more main data than has been buffered at all, the missing bytes
+            // belong to frames that precede the start of the decoding. That is expected when
+            // decoding starts in the middle of the stream, such as after a seek, and is not a fault
+            // in the stream. Otherwise, the missing bytes were lost to a fault, e.g. a dropped
+            // frame.
+            if main_data_begin <= self.buffered {
+                warn!("mpa: invalid main_data_begin, underflow by {underflow} bytes");
+            }
+            else {
+                debug!(
+                    "mpa: main_data_begin precedes the first frame, underflow by {underflow} bytes"
+                );
+            }
 
             underflow
         };
 
         self.consumed = 0;
+        self.buffered = self.buffered.saturating_add(main_data_len);
 
         Ok(underflow)
     }
@@ -110,7 +130,7 @@ impl BitResevoir {
 /// `FrameData` contains the side_info and main_data portions of a MPEG audio frame.
 #[derive(Default, Debug)]
 struct FrameData {
-    /// The byte offset into the bit resevoir indicating the location of the first bit of main_data.
+    /// The byte offset into the bit reservoir indicating the location of the first bit of main_data.
     /// If 0, main_data begins after the side_info of this frame.
     main_data_begin: u16,
     /// Scale factor selector information, per channel. Each channel has 4 groups of bands that may
@@ -118,7 +138,7 @@ struct FrameData {
     /// bits. Bands that share scale factors for both granules are indicated by a true. Otherwise,
     /// each granule must store its own set of scale factors.
     ///
-    /// Mapping of array indicies to bands [0..6, 6..11, 11..16, 16..21].
+    /// Mapping of array indices to bands [0..6, 6..11, 11..16, 16..21].
     scfsi: [[bool; 4]; 2],
     /// The granules.
     granules: [Granule; 2],
@@ -199,6 +219,10 @@ struct GranuleChannel {
     /// in length (maximum value 15). For MPEG2 with intensity stereo, a scale factor will not
     /// exceed 5 bits (maximum value 31) in length.
     scalefacs: [u8; 39],
+    /// For the intensity stereo channel of MPEG2/2.5 bitstreams, the largest intensity position
+    /// each scale factor (indexed like `scalefacs`) can carry given its bit length. Used as the
+    /// invalid intensity position by the mp3PRO intensity stereo mode.
+    is_pos_max: [u8; 39],
     /// The starting sample index of the rzero partition, or the count of big_values and count1
     /// samples.
     rzero: usize,
@@ -220,6 +244,7 @@ impl Default for GranuleChannel {
             scalefac_scale: false,
             count1table_select: 0,
             scalefacs: [0; 39],
+            is_pos_max: [31; 39],
             rzero: 0,
         }
     }
@@ -255,16 +280,48 @@ pub struct Layer3 {
     pub samples: [[[f32; 576]; 2]; 2],
     pub overlap: [[[f32; 18]; 32]; 2],
     pub synthesis: [synthesis::SynthesisState; 2],
-    pub resevoir: BitResevoir,
+    pub reservoir: BitReservoir,
 }
 
 impl Layer3 {
+    /// Verify the CRC-16 of a protected frame. `data` is the whole frame including the 4-byte
+    /// header. The CRC covers the last 2 bytes of the header and the side information. On a
+    /// mismatch, the bit reservoir is cleared since the frame is dropped.
+    ///
+    /// Layers 1 and 2 are not verified: their CRC covers the bit allocation and scale factor
+    /// selection information, whose length is only known after parsing it with the layer-specific
+    /// allocation tables.
+    pub(crate) fn verify_crc(&mut self, data: &[u8], header: &FrameHeader) -> Result<()> {
+        if !header.has_crc {
+            return Ok(());
+        }
+
+        let side_info_end = 6 + header.side_info_len();
+
+        let (Some(crc_bytes), Some(protected), Some(side_info)) =
+            (data.get(4..6), data.get(2..4), data.get(6..side_info_end))
+        else {
+            return decode_error("mpa: frame too small for crc");
+        };
+
+        let mut crc = Crc16Ansi::new(0xffff);
+        crc.process_buf_bytes(protected);
+        crc.process_buf_bytes(side_info);
+
+        if crc.crc() != u16::from_be_bytes([crc_bytes[0], crc_bytes[1]]) {
+            self.reservoir.clear();
+            return decode_error("mpa: crc mismatch");
+        }
+
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self {
             samples: [[[0f32; 576]; 2]; 2],
             overlap: [[[0f32; 18]; 32]; 2],
             synthesis: Default::default(),
-            resevoir: BitResevoir::new(),
+            reservoir: BitReservoir::new(),
         }
     }
 
@@ -275,13 +332,13 @@ impl Layer3 {
         underflow_bits: u32,
         frame_data: &mut FrameData,
     ) -> Result<usize> {
-        let main_data = self.resevoir.bytes_ref();
+        let main_data = self.reservoir.bytes_ref();
         let mut part2_3_begin = 0;
         let mut part2_3_skipped = 0;
 
         for gr in 0..header.n_granules() {
-            // If the resevoir underflowed (i.e., main_data_begin references bits not present in the
-            // resevoir) then skip the granule(s) the missing bits would belong to.
+            // If the reservoir underflowed (i.e., main_data_begin references bits not present in the
+            // reservoir) then skip the granule(s) the missing bits would belong to.
             if part2_3_skipped < underflow_bits {
                 // Zero the samples in the granule channel(s) and sum the part2/3 bits that were
                 // skipped.
@@ -377,46 +434,67 @@ impl Layer for Layer3 {
         header: &FrameHeader,
         out: &mut AudioBuffer<f32>,
     ) -> Result<()> {
+        self.decode_frame(reader, header, out, |_| IntensityMode::Iso)
+    }
+}
+
+impl Layer3 {
+    /// Decodes a frame. `intensity_mode` is called once the main data of the frame has been read,
+    /// before the stereo processing, with the ancillary data of the frame: the bit reservoir bytes
+    /// following the frame's main data (scale factors and Huffman coded samples). The ancillary
+    /// data runs to the end of the buffered main data and therefore may include main data of
+    /// following frames. The returned intensity stereo rule is used to decode the frame.
+    pub(crate) fn decode_frame(
+        &mut self,
+        reader: &mut BufReader<'_>,
+        header: &FrameHeader,
+        out: &mut AudioBuffer<f32>,
+        intensity_mode: impl FnOnce(&[u8]) -> IntensityMode,
+    ) -> Result<()> {
         // Initialize an empty FrameData to store the side_info and main_data portions of the
         // frame.
         let mut frame_data: FrameData = Default::default();
 
-        let _crc = if header.has_crc { Some(reader.read_be_u16()?) } else { None };
+        // The CRC is verified before decoding, see `verify_crc`.
+        if header.has_crc {
+            reader.read_be_u16()?;
+        }
 
         let buf = reader.read_buf_bytes_available_ref();
 
         let mut bs = BitReaderLtr::new(buf);
 
-        // Read side_info into the frame data.
-        // TODO: Use a MonitorStream to compute the CRC.
+        // Read side_info into the frame data. The CRC over it is verified before decoding.
         let side_info_len = match bitstream::read_side_info(&mut bs, header, &mut frame_data) {
             Ok(len) => len,
             Err(e) => {
                 // A failure in reading this packet will cause a discontinuity in the codec
                 // bitstream. Therefore, clear the bit reservoir since it will not be valid for the
                 // next packet.
-                self.resevoir.clear();
+                self.reservoir.clear();
                 return Err(e);
             }
         };
 
-        // Buffer main data into the bit resevoir.
+        // Buffer main data into the bit reservoir.
         let underflow =
-            self.resevoir.fill(&buf[side_info_len..], frame_data.main_data_begin as usize)?;
+            self.reservoir.fill(&buf[side_info_len..], frame_data.main_data_begin as usize)?;
 
         // Read the main data (scale factors and spectral samples).
         match self.read_main_data(header, 8 * underflow, &mut frame_data) {
             Ok(len) => {
-                // Consume the bytes of main data read from the resevoir.
-                self.resevoir.consume(len);
+                // Consume the bytes of main data read from the reservoir.
+                self.reservoir.consume(len);
             }
             Err(e) => {
                 // The bit reservoir was likely filled with invalid data. Clear it for the next
                 // packet.
-                self.resevoir.clear();
+                self.reservoir.clear();
                 return Err(e);
             }
         }
+
+        let intensity_mode = intensity_mode(self.reservoir.bytes_ref());
 
         for gr in 0..header.n_granules() {
             let granule = &mut frame_data.granules[gr];
@@ -430,14 +508,14 @@ impl Layer for Layer3 {
                 requantize::requantize(header, &granule.channels[1], &mut self.samples[gr][1]);
 
                 // Apply joint stereo processing if it is used.
-                stereo::stereo(header, granule, &mut self.samples[gr])?;
+                stereo::stereo(header, granule, intensity_mode, &mut self.samples[gr])?;
             }
 
             // Each granule will yield 576 samples. After reserving frames, all steps must be
-            // infalliable.
+            // infallible.
             out.render_uninit(Some(576));
 
-            // The next steps are independant of channel count.
+            // The next steps are independent of channel count.
             for ch in 0..header.n_channels() {
                 // Reorder the spectral samples in short blocks into sub-band order.
                 hybrid_synthesis::reorder(
@@ -477,5 +555,156 @@ impl Layer for Layer3 {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BitReservoir, Layer3};
+    use crate::common::{ChannelMode, Emphasis, FrameHeader, MpegLayer, MpegVersion};
+
+    use std::sync::{Mutex, Once};
+    use std::thread::{self, ThreadId};
+
+    /// The warnings and errors logged, and the thread that logged them.
+    static WARNINGS: Mutex<Vec<(ThreadId, String)>> = Mutex::new(Vec::new());
+
+    struct WarningLogger;
+
+    impl log::Log for WarningLogger {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                WARNINGS.lock().unwrap().push((thread::current().id(), record.args().to_string()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    /// Run `f`, and return the warnings and errors it logged. Tests run on parallel threads, so
+    /// only those logged by the current thread are returned.
+    fn logged_warnings(f: impl FnOnce()) -> Vec<String> {
+        static INIT: Once = Once::new();
+
+        INIT.call_once(|| {
+            log::set_logger(&WarningLogger).unwrap();
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+
+        let id = thread::current().id();
+
+        WARNINGS.lock().unwrap().retain(|(thread, _)| *thread != id);
+
+        f();
+
+        let warnings = WARNINGS.lock().unwrap();
+        warnings.iter().filter(|(thread, _)| *thread == id).map(|(_, msg)| msg.clone()).collect()
+    }
+
+    /// Bitwise MPEG audio CRC-16 (polynomial 0x8005, initial value 0xffff, MSB first).
+    fn mpeg_crc(bytes: &[u8]) -> u16 {
+        let mut crc = 0xffffu16;
+        for byte in bytes {
+            for i in (0..8).rev() {
+                let bit = (*byte >> i) & 1 != 0;
+                let top = crc & 0x8000 != 0;
+                crc <<= 1;
+                if bit != top {
+                    crc ^= 0x8005;
+                }
+            }
+        }
+        crc
+    }
+
+    /// A 44.1 kHz MPEG1 layer 3 stereo frame header.
+    pub(super) fn header() -> FrameHeader {
+        FrameHeader {
+            version: MpegVersion::Mpeg1,
+            layer: MpegLayer::Layer3,
+            bitrate: 128000,
+            is_free_format: false,
+            sample_rate: 44100,
+            sample_rate_idx: 0,
+            channel_mode: ChannelMode::Stereo,
+            emphasis: Emphasis::None,
+            is_copyrighted: false,
+            is_original: false,
+            has_padding: false,
+            has_crc: true,
+            frame_size: 417,
+        }
+    }
+
+    fn frame() -> Vec<u8> {
+        let mut data = vec![0u8; 4 + 417];
+        data[..4].copy_from_slice(&[0xff, 0xfa, 0x90, 0x44]);
+        for (i, b) in data[6..38].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+        let mut protected = data[2..4].to_vec();
+        protected.extend_from_slice(&data[6..38]);
+        let crc = mpeg_crc(&protected);
+        data[4..6].copy_from_slice(&crc.to_be_bytes());
+        data
+    }
+
+    #[test]
+    fn verify_crc_accepts_valid_and_rejects_corrupt_frame() {
+        let mut layer = Layer3::new();
+        let header = header();
+
+        let mut data = frame();
+        assert!(layer.verify_crc(&data, &header).is_ok());
+
+        data[20] ^= 0x04;
+        assert!(layer.verify_crc(&data, &header).is_err());
+
+        assert!(layer.verify_crc(&data[..20], &header).is_err());
+    }
+
+    /// The frames at the start of the decoding (e.g., after a seek) may reuse main data of frames
+    /// that were not decoded. That is expected and must not be reported as a fault, but main data
+    /// that is missing in the middle of the decoding is.
+    #[test]
+    fn verify_underflow_before_the_first_frame_is_not_a_warning() {
+        let main_data = [0u8; 100];
+
+        // The first frame reuses 50 bytes the reservoir never had, then the second reuses 150
+        // bytes of which 50 are not in the first frame.
+        let warnings = logged_warnings(|| {
+            let mut reservoir = BitReservoir::new();
+            assert_eq!(reservoir.fill(&main_data, 50).unwrap(), 50);
+            assert_eq!(reservoir.fill(&main_data, 150).unwrap(), 50);
+        });
+
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // The second frame reuses 60 bytes after the first frame was read in full. The bytes
+        // should be in the reservoir, but are not.
+        let warnings = logged_warnings(|| {
+            let mut reservoir = BitReservoir::new();
+            assert_eq!(reservoir.fill(&main_data, 0).unwrap(), 0);
+            reservoir.consume(100);
+            assert_eq!(reservoir.fill(&main_data, 60).unwrap(), 60);
+        });
+
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("underflow by 60 bytes"), "{warnings:?}");
+
+        // A new decoder state starts over.
+        let warnings = logged_warnings(|| {
+            let mut layer = Layer3::new();
+            assert_eq!(layer.reservoir.fill(&main_data, 0).unwrap(), 0);
+
+            let mut layer = Layer3::new();
+            assert_eq!(layer.reservoir.fill(&main_data, 30).unwrap(), 30);
+        });
+
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

@@ -18,17 +18,25 @@ use std::{f32, f64};
 use lazy_static::lazy_static;
 
 use log::info;
-
-/// The length of the `POW43` table.
-const POW43_LEN: usize = 8207;
+use symphonia_core::dsp::quant::{POW43_LEN, pow43_table};
 
 lazy_static! {
-    /// Lookup table for computing x(i) = s(i)^(4/3) where s(i) is a decoded Huffman sample. The
-    /// value of s(i) is bound between 0..8207.
-    static ref POW43: Box<[f32; POW43_LEN]> = {
-        let pow43: Vec<f32> = (0..POW43_LEN).map(|i| f32::powf(i as f32, 4.0 / 3.0)).collect();
-        pow43.into_boxed_slice().try_into().expect("vec initialized to POW43_LEN")
-    };
+    /// Lookup table for 2^(0.25*k) where k = A - B for long blocks, indexed by `k + POW2AB_OFFSET`.
+    static ref POW2AB: Vec<f32> =
+        (-POW2AB_OFFSET..=POW2AB_MAX).map(|k| f64::powf(2.0, 0.25 * f64::from(k)) as f32).collect();
+}
+
+/// The most negative value of A - B, negated. A is at least -210 and B is at most 4 * (31 + 3).
+const POW2AB_OFFSET: i32 = 350;
+/// The most positive value of A - B. A is at most 255 - 210.
+const POW2AB_MAX: i32 = 45;
+
+#[inline(always)]
+fn pow2ab(k: i32) -> f32 {
+    match POW2AB.get((k + POW2AB_OFFSET) as usize) {
+        Some(v) => *v,
+        None => f64::powf(2.0, 0.25 * f64::from(k)) as f32,
+    }
 }
 
 /// Zero a sample buffer.
@@ -58,7 +66,7 @@ pub(super) fn read_huffman_samples<B: ReadBitsLtr>(
 
     // Dereference the POW43 table once per granule since there is a tiny overhead each time a
     // lazy_static is dereferenced that should be amortized over as many samples as possible.
-    let pow43: &[f32; POW43_LEN] = &POW43;
+    let pow43: &[f32; POW43_LEN] = pow43_table();
 
     let mut bits_read = 0;
     let mut i = 0;
@@ -217,7 +225,7 @@ pub(super) fn read_huffman_samples<B: ReadBitsLtr>(
     // Word on the street is that some encoders are poor at "stuffing" bits, resulting in part3_len
     // being ever so slightly too large. This causes the Huffman decode loop to decode the next few
     // bits as spectral samples. However, these bits are actually random data and are not real
-    // samples, therefore, undo them! The caller will be reponsible for re-aligning the bitstream
+    // samples, therefore, undo them! The caller will be responsible for re-aligning the bitstream
     // reader. Candy Pop confirms this.
     else if bits_read > part3_bits && i > big_values_len {
         info!("count1 overrun, malformed bitstream");
@@ -277,7 +285,7 @@ fn requantize_long(channel: &GranuleChannel, bands: &[usize], buf: &mut [f32; 57
         // Calculate 2^(0.25*A) * 2^(-B). This can be rewritten as 2^{ 0.25 * (A - 4 * B) }.
         // Since scalefac_shift was multiplies by 4 above, the final equation becomes
         // 2^{ 0.25 * (A - B) }.
-        let pow2ab = f64::powf(2.0, 0.25 * f64::from(a - b)) as f32;
+        let scale = pow2ab(a - b);
 
         // Calculate the ending sample index for the scale-factor band, clamping it to the length of
         // the sample buffer.
@@ -285,7 +293,7 @@ fn requantize_long(channel: &GranuleChannel, bands: &[usize], buf: &mut [f32; 57
 
         // The sample buffer contains s(i)^(4/3), now multiply in 2^(0.25*A) * 2^(-B) to get xr(i).
         for sample in &mut buf[*start..band_end] {
-            *sample *= pow2ab;
+            *sample *= scale;
         }
     }
 }
@@ -310,7 +318,7 @@ fn requantize_short(
     // Note: The samples in buf are the result of s(i)^(4/3) for each sample i.
     debug_assert!(bands.len() <= 40);
 
-    // Calculate the window-independant part of A: global_gain[gr] - 210.
+    // Calculate the window-independent part of A: global_gain[gr] - 210.
     let gain = i32::from(channel.global_gain) - 210;
 
     // Calculate A for each window.
@@ -371,11 +379,103 @@ pub(super) fn requantize(header: &FrameHeader, channel: &GranuleChannel, buf: &m
             let bands = SFB_MIXED_BANDS[header.sample_rate_idx];
             let switch = SFB_MIXED_SWITCH_POINT[header.sample_rate_idx];
 
+            // The switch point is the index of the first short band, thus the band edges of the
+            // long bands are `bands[..=switch]` (the last edge is the start of the short bands).
             requantize_long(channel, &bands[..=switch], buf);
             requantize_short(channel, &bands[switch..], switch, buf);
         }
         _ => {
             requantize_long(channel, &SFB_LONG_BANDS[header.sample_rate_idx], buf);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::header;
+    use super::*;
+    use crate::common::MpegVersion;
+
+    /// The expected scale of a band: 2^(0.25 * (A - 8 * subblock_gain)) * 2^(-0.5 * scalefac).
+    fn scale(global_gain: u8, subblock_gain: u8, scalefac: u8) -> f32 {
+        let a = f64::from(global_gain) - 210.0 - 8.0 * f64::from(subblock_gain);
+        f64::powf(2.0, 0.25 * a - 0.5 * f64::from(scalefac)) as f32
+    }
+
+    fn mixed_channel(switch: usize) -> GranuleChannel {
+        let mut channel = GranuleChannel {
+            block_type: BlockType::Short { is_mixed: true },
+            global_gain: 200,
+            subblock_gain: [0, 1, 2],
+            rzero: 576,
+            ..Default::default()
+        };
+
+        // Every scale-factor is distinct to detect a band being scaled with the wrong one.
+        for (i, scalefac) in channel.scalefacs[..switch + 27].iter_mut().enumerate() {
+            *scalefac = 1 + (i % 11) as u8;
+        }
+
+        channel
+    }
+
+    /// The long bands of a mixed block, which cover the first 36 samples, must all be requantized.
+    /// The short bands that follow each use the window's subblock gain, and the scale-factors that
+    /// follow those of the long bands.
+    #[test]
+    fn verify_requantize_mixed_block_scales_all_bands() {
+        for (version, sample_rate_idx) in [
+            (MpegVersion::Mpeg1, 0),
+            (MpegVersion::Mpeg1, 1),
+            (MpegVersion::Mpeg1, 2),
+            (MpegVersion::Mpeg2, 3),
+            (MpegVersion::Mpeg2, 4),
+            (MpegVersion::Mpeg2, 5),
+            (MpegVersion::Mpeg2p5, 6),
+            (MpegVersion::Mpeg2p5, 7),
+        ] {
+            let mut header = header();
+            header.version = version;
+            header.sample_rate_idx = sample_rate_idx;
+
+            let bands = SFB_MIXED_BANDS[sample_rate_idx];
+            let switch = SFB_MIXED_SWITCH_POINT[sample_rate_idx];
+
+            // The long block spans two sub-bands.
+            assert_eq!(bands[switch], 36);
+
+            let channel = mixed_channel(switch);
+
+            let mut buf = [1.0f32; 576];
+            requantize(&header, &channel, &mut buf);
+
+            // The long bands.
+            for (band, edges) in bands[..=switch].windows(2).enumerate() {
+                let expected = scale(channel.global_gain, 0, channel.scalefacs[band]);
+
+                for (k, sample) in buf[edges[0]..edges[1]].iter().enumerate() {
+                    assert!(
+                        (sample - expected).abs() <= expected * 1e-6,
+                        "rate index {sample_rate_idx}, long band {band}, sample {k}: {sample} != {expected}"
+                    );
+                }
+            }
+
+            // The short bands.
+            for (i, edges) in bands[switch..].windows(2).enumerate() {
+                let expected = scale(
+                    channel.global_gain,
+                    channel.subblock_gain[i % 3],
+                    channel.scalefacs[switch + i],
+                );
+
+                for (k, sample) in buf[edges[0]..edges[1]].iter().enumerate() {
+                    assert!(
+                        (sample - expected).abs() <= expected * 1e-6,
+                        "rate index {sample_rate_idx}, short band {i}, sample {k}: {sample} != {expected}"
+                    );
+                }
+            }
         }
     }
 }
