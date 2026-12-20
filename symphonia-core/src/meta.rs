@@ -56,7 +56,7 @@ use std::fmt;
 use std::num::NonZeroU8;
 use std::sync::Arc;
 
-use crate::common::{FourCc, Limit};
+use crate::common::Limit;
 use crate::errors::Result;
 use crate::io::MediaSourceStream;
 use crate::units::Time;
@@ -65,25 +65,7 @@ use crate::units::Time;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MetadataId(u32);
 
-impl MetadataId {
-    /// Create a new metadata ID from a FourCC.
-    pub const fn new(cc: FourCc) -> MetadataId {
-        // A FourCc always only contains ASCII characters. Therefore, the upper bits are always 0.
-        Self(0x8000_0000 | u32::from_be_bytes(cc.get()))
-    }
-}
-
-impl From<FourCc> for MetadataId {
-    fn from(value: FourCc) -> Self {
-        MetadataId::new(value)
-    }
-}
-
-impl fmt::Display for MetadataId {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{:#x}", self.0)
-    }
-}
+crate::common::impl_fourcc_id!(MetadataId);
 
 /// Null metadata format
 pub const METADATA_ID_NULL: MetadataId = MetadataId(0x0);
@@ -393,6 +375,37 @@ pub enum StandardTag {
     Work(Arc<String>),
     Writer(Arc<String>),
     WrittenDate(Arc<String>),
+}
+
+impl StandardTag {
+    /// Get the numeric value of a ReplayGain tag, or `None` if this is not a ReplayGain tag or
+    /// its value is not a number.
+    ///
+    /// Gains and ranges are in dB, peaks are linear sample amplitudes (1.0 is full scale), and
+    /// the reference loudness is in the unit it was written with (dB SPL or LUFS). Values are
+    /// written as text, such as `-6.48 dB`, `0.988525`, `89.0 dB` or `-18.00 LUFS` (ReplayGain
+    /// 2.0 specification, "Metadata format"); a trailing `dB` or `LUFS` unit is ignored.
+    pub fn replaygain_value(&self) -> Option<f64> {
+        let text = match self {
+            StandardTag::ReplayGainAlbumGain(v)
+            | StandardTag::ReplayGainAlbumPeak(v)
+            | StandardTag::ReplayGainAlbumRange(v)
+            | StandardTag::ReplayGainReferenceLoudness(v)
+            | StandardTag::ReplayGainTrackGain(v)
+            | StandardTag::ReplayGainTrackPeak(v)
+            | StandardTag::ReplayGainTrackRange(v) => v.trim(),
+            _ => return None,
+        };
+
+        let lower = text.to_ascii_lowercase();
+        let number = ["lufs", "db"]
+            .iter()
+            .find_map(|unit| lower.strip_suffix(unit))
+            .unwrap_or(&lower)
+            .trim_end();
+
+        number.parse::<f64>().ok().filter(|value| value.is_finite())
+    }
 }
 
 /// The value of a [`RawTag`].
@@ -945,4 +958,27 @@ pub mod well_known {
     pub const METADATA_ID_MATROSKA: MetadataId = MetadataId(0x403);
     /// ISOMP4 tags
     pub const METADATA_ID_ISOMP4: MetadataId = MetadataId(0x404);
+    /// CAF `info` chunk tags
+    pub const METADATA_ID_CAF: MetadataId = MetadataId(0x405);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_replaygain_value() {
+        let value = |tag: fn(Arc<String>) -> StandardTag, text: &str| {
+            tag(Arc::new(text.to_string())).replaygain_value()
+        };
+
+        assert_eq!(value(StandardTag::ReplayGainTrackGain, "-6.48 dB"), Some(-6.48));
+        assert_eq!(value(StandardTag::ReplayGainAlbumGain, "+2.10dB"), Some(2.10));
+        assert_eq!(value(StandardTag::ReplayGainTrackPeak, " 0.988525 "), Some(0.988525));
+        assert_eq!(value(StandardTag::ReplayGainReferenceLoudness, "-18.00 LUFS"), Some(-18.0));
+        assert_eq!(value(StandardTag::ReplayGainTrackRange, "5.5 DB"), Some(5.5));
+        assert_eq!(value(StandardTag::ReplayGainTrackGain, "loud"), None);
+        assert_eq!(value(StandardTag::ReplayGainTrackGain, "inf dB"), None);
+        assert_eq!(value(StandardTag::Album, "1.0"), None);
+    }
 }

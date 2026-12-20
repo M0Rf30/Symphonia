@@ -126,20 +126,16 @@ impl<'a, S: Sample> Iterator for AudioPlanesMut<'a, S> {
 /// Iterator over interleaved samples.
 pub struct Interleaved<'a, S: Sample> {
     planes: &'a [Vec<S>],
-    num_planes: usize,
-    index: usize,
-    end: usize,
+    frame: usize,
+    plane: usize,
+    remaining: usize,
 }
 
 impl<S: Sample> Interleaved<'_, S> {
     fn new(planes: &[Vec<S>], bound: Range<usize>) -> Interleaved<'_, S> {
-        let num_planes = planes.len();
-        let len = bound.len();
+        let remaining = bound.len() * planes.len();
 
-        let index = bound.start * num_planes;
-        let end = index + len * num_planes;
-
-        Interleaved { planes, num_planes, index, end }
+        Interleaved { planes, frame: bound.start, plane: 0, remaining }
     }
 }
 
@@ -147,13 +143,18 @@ impl<S: Sample> Iterator for Interleaved<'_, S> {
     type Item = S;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.index < self.end {
-            let frame = self.index / self.num_planes;
-            let plane = self.index % self.num_planes;
+        if self.remaining > 0 {
+            let sample = self.planes[self.plane][self.frame];
 
-            self.index += 1;
+            self.remaining -= 1;
+            self.plane += 1;
 
-            return Some(self.planes[plane][frame]);
+            if self.plane == self.planes.len() {
+                self.plane = 0;
+                self.frame += 1;
+            }
+
+            return Some(sample);
         }
         None
     }
@@ -188,7 +189,7 @@ pub trait Audio<S: Sample> {
             .and_then(|idx| self.plane(idx))
     }
 
-    /// Try to get immutable slices to a pair of audio planes at the canonical buffer indicies
+    /// Try to get immutable slices to a pair of audio planes at the canonical buffer indices
     /// `idx0` and `idx1`.
     ///
     /// # Panics
@@ -245,7 +246,7 @@ pub trait Audio<S: Sample> {
 
     /// Copy all audio planes to discrete slices.
     ///
-    /// If the sample format of a slice differs a sampe format conversion will occur.
+    /// If the sample format of a slice differs a sample format conversion will occur.
     ///
     /// # Panics
     ///
@@ -337,7 +338,7 @@ pub trait AudioMut<S: Sample>: Audio<S> {
             .and_then(move |idx| self.plane_mut(idx))
     }
 
-    /// Try to get mutable slices to a pair of audio planes at the canonical buffer indicies `idx0`
+    /// Try to get mutable slices to a pair of audio planes at the canonical buffer indices `idx0`
     /// and `idx1`.
     ///
     /// # Panics

@@ -128,7 +128,7 @@ pub mod vlc {
         u32
     );
 
-    /// The concerete type for a codebook entry. May be either a Jump or Value entry.
+    /// The concrete type for a codebook entry. May be either a Jump or Value entry.
     #[derive(Copy, Clone)]
     pub(super) enum Entry<E: CodebookEntry> {
         /// A jump entry indicates to the decoder that the next codebook entry should be looked-up
@@ -200,7 +200,7 @@ pub mod vlc {
     struct CodebookBlock<E: CodebookEntry> {
         /// The number of prefix bits the block consumes.
         width: u8,
-        /// Map of unique child block prefixes to indicies in the codebook table.
+        /// Map of unique child block prefixes to indices in the codebook table.
         nodes: BTreeMap<u16, usize>,
         /// Codebook value entries whose codewords terminate in this block.
         values: Vec<CodebookValue<E>>,
@@ -272,7 +272,7 @@ pub mod vlc {
                 // The starting index of the current block.
                 let table_base = table.len();
 
-                // Resize the table to accomodate all entries within the block.
+                // Resize the table to accommodate all entries within the block.
                 table.resize(table_base + block_len, Default::default());
 
                 // Push child blocks onto the queue and record the jump entries in the table. Jumps
@@ -521,7 +521,7 @@ pub trait ReadBitsLtr: private::FetchBitsLtr {
             }
 
             if num_bits > 0 {
-                // Shift out in two parts to prevent panicing when num_bits == 64.
+                // Shift out in two parts to prevent panicking when num_bits == 64.
                 self.consume_bits(num_bits - 1);
                 self.consume_bits(1);
             }
@@ -568,7 +568,7 @@ pub trait ReadBitsLtr: private::FetchBitsLtr {
     fn read_bits_leq32(&mut self, mut bit_width: u32) -> io::Result<u32> {
         debug_assert!(bit_width <= u32::BITS);
 
-        // Shift in two 32-bit operations instead of a single 64-bit operation to avoid panicing
+        // Shift in two 32-bit operations instead of a single 64-bit operation to avoid panicking
         // when bit_width == 0 (and thus shifting right 64-bits). This is preferred to branching
         // the bit_width == 0 case, since reading up-to 32-bits at a time is a hot code-path.
         let mut bits = (self.get_bits() >> u32::BITS) >> (u32::BITS - bit_width);
@@ -621,7 +621,7 @@ pub trait ReadBitsLtr: private::FetchBitsLtr {
                 bits |= self.get_bits() >> (u64::BITS - bit_width);
             }
 
-            // Shift in two parts to prevent panicing when bit_width == 64.
+            // Shift in two parts to prevent panicking when bit_width == 64.
             self.consume_bits(bit_width - 1);
             self.consume_bits(1);
 
@@ -836,7 +836,20 @@ impl<B: ReadBytes> private::FetchBitsLtr for BitStreamLtr<'_, B> {
 
     #[inline(always)]
     fn fetch_bits_partial(&mut self) -> io::Result<()> {
-        todo!()
+        while self.n_bits_left <= u64::BITS - u8::BITS {
+            match self.reader.read_u8() {
+                Ok(byte) => {
+                    self.bits |= u64::from(byte) << (u64::BITS - u8::BITS - self.n_bits_left);
+                    self.n_bits_left += u8::BITS;
+                }
+                // Report the error only if no bits are available; otherwise the caller decodes
+                // what is cached and the error resurfaces on the next fetch.
+                Err(err) if self.n_bits_left == 0 => return Err(err),
+                Err(_) => break,
+            }
+        }
+
+        Ok(())
     }
 
     #[inline(always)]
@@ -862,6 +875,10 @@ impl<B: ReadBytes> ReadBitsLtr for BitStreamLtr<'_, B> {}
 ///
 /// Stated another way, if N-bits are read from a `BitReaderLtr` then bit 0, the first bit read,
 /// is the most-significant bit, and bit N-1, the last bit read, is the least-significant.
+///
+/// A `BitReaderLtr` is cheap to clone, which allows a decoder to read ahead of a position and then
+/// continue from it, or from an earlier one.
+#[derive(Clone)]
 pub struct BitReaderLtr<'a> {
     buf: &'a [u8],
     bits: u64,
@@ -878,17 +895,30 @@ impl<'a> BitReaderLtr<'a> {
 impl private::FetchBitsLtr for BitReaderLtr<'_> {
     #[inline]
     fn fetch_bits_partial(&mut self) -> io::Result<()> {
+        const WORD_LEN: usize = std::mem::size_of::<u64>();
+
         let num_bytes = (u64::BITS - self.n_bits_left) as usize >> 3;
+        let read_len = min(self.buf.len(), num_bytes);
 
-        let mut num_bytes_read = 0;
+        if read_len > 0 {
+            if let Some(bytes) = self.buf.first_chunk::<WORD_LEN>() {
+                // Fast path: at least 8 bytes remain, so load them with a single 64-bit read.
+                let read_bits = (read_len as u32) << 3;
+                // Mask off the lookahead bytes that this refill does not consume.
+                let word = u64::from_be_bytes(*bytes) & (u64::MAX << (u64::BITS - read_bits));
+                self.bits |= word >> self.n_bits_left;
+                self.n_bits_left += read_bits;
+            }
+            else {
+                // Slow path: drain the last few bytes of the buffer one at a time.
+                for &byte in &self.buf[..read_len] {
+                    self.bits |= u64::from(byte) << (u64::BITS - 8 - self.n_bits_left);
+                    self.n_bits_left += 8;
+                }
+            }
 
-        for &byte in self.buf.iter().take(num_bytes) {
-            self.bits |= u64::from(byte) << (u64::BITS - 8 - self.n_bits_left);
-            self.n_bits_left += 8;
-            num_bytes_read += 1;
+            self.buf = &self.buf[read_len..];
         }
-
-        self.buf = &self.buf[num_bytes_read..];
 
         Ok(())
     }
@@ -960,7 +990,7 @@ pub trait ReadBitsRtl: private::FetchBitsRtl {
             }
 
             if num_bits > 0 {
-                // Shift out in two parts to prevent panicing when num_bits == 64.
+                // Shift out in two parts to prevent panicking when num_bits == 64.
                 self.consume_bits(num_bits - 1);
                 self.consume_bits(1);
             }
@@ -1060,11 +1090,11 @@ pub trait ReadBitsRtl: private::FetchBitsRtl {
                 bits |= self.get_bits() << (bit_width - bits_needed);
             }
 
-            // Shift in two parts to prevent panicing when bit_width == 64.
+            // Shift in two parts to prevent panicking when bit_width == 64.
             self.consume_bits(bits_needed - 1);
             self.consume_bits(1);
 
-            // Generate the mask in two parts to prevent panicing when bit_width == 64.
+            // Generate the mask in two parts to prevent panicking when bit_width == 64.
             let mask = !((!0 << (bit_width - 1)) << 1);
 
             Ok(bits & mask)
@@ -1276,7 +1306,20 @@ impl<B: ReadBytes> private::FetchBitsRtl for BitStreamRtl<'_, B> {
 
     #[inline(always)]
     fn fetch_bits_partial(&mut self) -> io::Result<()> {
-        todo!()
+        while self.n_bits_left <= u64::BITS - u8::BITS {
+            match self.reader.read_u8() {
+                Ok(byte) => {
+                    self.bits |= u64::from(byte) << self.n_bits_left;
+                    self.n_bits_left += u8::BITS;
+                }
+                // Report the error only if no bits are available; otherwise the caller decodes
+                // what is cached and the error resurfaces on the next fetch.
+                Err(err) if self.n_bits_left == 0 => return Err(err),
+                Err(_) => break,
+            }
+        }
+
+        Ok(())
     }
 
     #[inline(always)]
@@ -1318,17 +1361,30 @@ impl<'a> BitReaderRtl<'a> {
 impl private::FetchBitsRtl for BitReaderRtl<'_> {
     #[inline]
     fn fetch_bits_partial(&mut self) -> io::Result<()> {
+        const WORD_LEN: usize = std::mem::size_of::<u64>();
+
         let num_bytes = (u64::BITS - self.n_bits_left) as usize >> 3;
+        let read_len = min(self.buf.len(), num_bytes);
 
-        let mut num_bytes_read = 0;
+        if read_len > 0 {
+            if let Some(bytes) = self.buf.first_chunk::<WORD_LEN>() {
+                // Fast path: at least 8 bytes remain, so load them with a single 64-bit read.
+                let read_bits = (read_len as u32) << 3;
+                // Mask off the lookahead bytes that this refill does not consume.
+                let word = u64::from_le_bytes(*bytes) & (u64::MAX >> (u64::BITS - read_bits));
+                self.bits |= word << self.n_bits_left;
+                self.n_bits_left += read_bits;
+            }
+            else {
+                // Slow path: drain the last few bytes of the buffer one at a time.
+                for &byte in &self.buf[..read_len] {
+                    self.bits |= u64::from(byte) << self.n_bits_left;
+                    self.n_bits_left += 8;
+                }
+            }
 
-        for &byte in self.buf.iter().take(num_bytes) {
-            self.bits |= u64::from(byte) << self.n_bits_left;
-            self.n_bits_left += 8;
-            num_bytes_read += 1;
+            self.buf = &self.buf[read_len..];
         }
-
-        self.buf = &self.buf[num_bytes_read..];
 
         Ok(())
     }
@@ -1384,6 +1440,80 @@ mod tests {
     use super::vlc::{BitOrder, Codebook, CodebookBuilder, Entry8x8};
     use super::{BitReaderLtr, ReadBitsLtr};
     use super::{BitReaderRtl, ReadBitsRtl};
+
+    /// Checks that partial refills keep the cache consistent with the stream (cached bits equal the
+    /// next stream bits, unused bits are zero, no bits are lost) for every buffer length.
+    #[test]
+    fn verify_partial_refill_matches_bit_model() {
+        use rand::RngExt as _;
+
+        use super::FiniteBitStream;
+        use super::private::{FetchBitsLtr, FetchBitsRtl};
+
+        let mut rng = rand::rngs::SmallRng::seed_from_u64(0x5eed);
+
+        for len in 0..40usize {
+            let buf: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+            let total = 8 * len as u64;
+            // Stream bit `i` in LTR (msb first) and RTL (lsb first) order.
+            let ltr_bit = |i: u64| u64::from(buf[(i / 8) as usize] >> (7 - i % 8) & 1);
+            let rtl_bit = |i: u64| u64::from(buf[(i / 8) as usize] >> (i % 8) & 1);
+
+            for _ in 0..50 {
+                let mut l = BitReaderLtr::new(&buf);
+                let mut r = BitReaderRtl::new(&buf);
+                let mut pos = 0u64;
+
+                loop {
+                    // Refill both readers, then check the cache.
+                    l.fetch_bits_partial().unwrap();
+                    r.fetch_bits_partial().unwrap();
+
+                    for (is_ltr, bits, n) in [
+                        (true, l.get_bits(), l.num_bits_left()),
+                        (false, r.get_bits(), r.num_bits_left()),
+                    ] {
+                        let mut expect = 0u64;
+                        for k in 0..u64::from(n) {
+                            if is_ltr {
+                                expect |= ltr_bit(pos + k) << (63 - k);
+                            }
+                            else {
+                                expect |= rtl_bit(pos + k) << k;
+                            }
+                        }
+                        assert_eq!(bits, expect, "len={len} pos={pos} ltr={is_ltr}");
+                        assert!(n == 64 || pos + u64::from(n) == total || n > 56, "under-filled");
+                    }
+                    assert_eq!(l.bits_left(), total - pos);
+                    assert_eq!(r.bits_left(), total - pos);
+
+                    if pos == total {
+                        break;
+                    }
+
+                    // Consume a random number of bits that are present in the cache.
+                    let avail = l.num_bits_left().min(32);
+                    let n = rng.random_range(0..=avail);
+                    assert_eq!(
+                        l.read_bits_leq32(n).unwrap(),
+                        (0..n).fold(0u32, |a, k| { a << 1 | ltr_bit(pos + u64::from(k)) as u32 })
+                    );
+                    assert_eq!(
+                        r.read_bits_leq32(n).unwrap(),
+                        (0..n).fold(0u32, |a, k| { a | (rtl_bit(pos + u64::from(k)) as u32) << k })
+                    );
+                    pos += u64::from(n);
+                    // Guarantee progress when the random draw consumed nothing.
+                    if n == 0 && l.num_bits_left() > 0 {
+                        l.read_bool().unwrap();
+                        r.read_bool().unwrap();
+                        pos += 1;
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     #[allow(clippy::bool_assert_comparison)]
@@ -1677,8 +1807,8 @@ mod tests {
         // Empty codebook.
         let mut builder = CodebookBuilder::new(BitOrder::Verbatim);
         let codebook = builder.make::<Entry8x8>(&[], &[], &[]);
-        assert_eq!(codebook.is_ok(), true);
-        assert_eq!(codebook.unwrap().is_empty(), true);
+        assert!(codebook.is_ok());
+        assert!(codebook.unwrap().is_empty());
     }
 
     fn generate_codebook(bit_order: BitOrder) -> (Codebook<Entry8x8>, Vec<u8>, &'static str) {
@@ -1715,10 +1845,7 @@ mod tests {
         const CODE_LENS: [u8; 25] =
             [3, 3, 3, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7];
 
-        const VALUES: [u8; 25] = [
-            b'i', b' ', b'e', b't', b's', b'l', b'n', b'o', b'.', b'r', b'g', b'h', b'u', b'p',
-            b'w', b',', b'f', b'y', b'm', b'v', b'a', b'd', b'b', b'c', b'T',
-        ];
+        const VALUES: [u8; 25] = *b"i etslno.rghupw,fymvadbcT";
 
         // Encoded data in MSb bit-order.
         const DATA: [u8; 57] = [
@@ -1758,6 +1885,38 @@ mod tests {
     }
 
     #[test]
+    fn verify_bitstreamltr_stream_read_codebook() {
+        use super::BitStreamLtr;
+        use crate::io::BufReader;
+
+        let (codebook, buf, text) = generate_codebook(BitOrder::Verbatim);
+
+        let mut reader = BufReader::new(&buf);
+        let mut bs = BitStreamLtr::new(&mut reader);
+
+        let decoded: Vec<u8> =
+            (0..text.len()).map(|_| bs.read_codebook(&codebook).unwrap().0).collect();
+
+        assert_eq!(text, std::str::from_utf8(&decoded).unwrap());
+    }
+
+    #[test]
+    fn verify_bitstreamrtl_stream_read_codebook() {
+        use super::BitStreamRtl;
+        use crate::io::BufReader;
+
+        let (codebook, buf, text) = generate_codebook(BitOrder::Reverse);
+
+        let mut reader = BufReader::new(&buf);
+        let mut bs = BitStreamRtl::new(&mut reader);
+
+        let decoded: Vec<u8> =
+            (0..text.len()).map(|_| bs.read_codebook(&codebook).unwrap().0).collect();
+
+        assert_eq!(text, std::str::from_utf8(&decoded).unwrap());
+    }
+
+    #[test]
     fn fuzz_bitstreamltr_read_codebook() {
         // Short fuzzing of codebook decoding.
         use rand::rngs::SmallRng;
@@ -1772,7 +1931,7 @@ mod tests {
 
             let mut bs = BitReaderLtr::new(&buf);
 
-            while let Ok(_) = bs.read_codebook(&codebook) {}
+            while bs.read_codebook(&codebook).is_ok() {}
 
             assert_eq!(bs.buf.len(), 0);
         }
@@ -2089,7 +2248,7 @@ mod tests {
 
             let mut bs = BitReaderRtl::new(&buf);
 
-            while let Ok(_) = bs.read_codebook(&codebook) {}
+            while bs.read_codebook(&codebook).is_ok() {}
 
             assert_eq!(bs.buf.len(), 0);
         }

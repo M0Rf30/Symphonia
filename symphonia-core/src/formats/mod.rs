@@ -11,7 +11,6 @@
 use std::fmt;
 
 use crate::codecs::{CodecParameters, audio, subtitle, video};
-use crate::common::FourCc;
 use crate::errors::Result;
 use crate::io::MediaSourceStream;
 use crate::meta::{ChapterGroup, Metadata, MetadataLog};
@@ -40,25 +39,7 @@ pub mod util;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FormatId(u32);
 
-impl FormatId {
-    /// Create a new format ID from a FourCC.
-    pub const fn new(cc: FourCc) -> FormatId {
-        // A FourCc always only contains ASCII characters. Therefore, the upper bits are always 0.
-        Self(0x8000_0000 | u32::from_be_bytes(cc.get()))
-    }
-}
-
-impl From<FourCc> for FormatId {
-    fn from(value: FourCc) -> Self {
-        FormatId::new(value)
-    }
-}
-
-impl fmt::Display for FormatId {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{:#x}", self.0)
-    }
-}
+crate::common::impl_fourcc_id!(FormatId);
 
 /// Null container format
 pub const FORMAT_ID_NULL: FormatId = FormatId(0x0);
@@ -150,10 +131,45 @@ pub struct ExternalFormatData {
     /// Optional metadata.
     ///
     /// When provided, the `FormatReader` will take the metadata revisions in this log and use them
-    /// as them as the first metdata revisions for the container.
+    /// as them as the first metadata revisions for the container.
     pub metadata: Option<MetadataLog>,
     /// Optional chapter information.
     pub chapters: Option<ChapterGroup>,
+    /// Optional sidecar (companion) byte source for formats whose data is split over two
+    /// files, such as the `.wvc` correction file that accompanies a hybrid WavPack `.wv` file.
+    ///
+    /// A `FormatReader` that supports a sidecar takes it (see [`SidecarSource::take`]); readers
+    /// that do not simply ignore it.
+    pub sidecar: Option<SidecarSource>,
+}
+
+/// A cloneable, take-once handle to a caller-provided secondary [`MediaSource`](crate::io::MediaSource) (a "sidecar"
+/// file) that accompanies the primary source passed to a `FormatReader`.
+///
+/// `FormatOptions` must be `Clone`, but a `MediaSource` generally cannot be, so the source is
+/// shared behind a lock and handed to whichever `FormatReader` takes it first.
+#[derive(Clone)]
+pub struct SidecarSource {
+    inner: std::sync::Arc<std::sync::Mutex<Option<Box<dyn crate::io::MediaSource>>>>,
+}
+
+impl SidecarSource {
+    /// Wrap `source` in a new `SidecarSource`.
+    pub fn new(source: Box<dyn crate::io::MediaSource>) -> Self {
+        SidecarSource { inner: std::sync::Arc::new(std::sync::Mutex::new(Some(source))) }
+    }
+
+    /// Take the source out of this handle (and all of its clones). Returns `None` if it was
+    /// already taken.
+    pub fn take(&self) -> Option<Box<dyn crate::io::MediaSource>> {
+        self.inner.lock().ok().and_then(|mut source| source.take())
+    }
+}
+
+impl fmt::Debug for SidecarSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SidecarSource").finish_non_exhaustive()
+    }
 }
 
 impl Default for FormatOptions {
@@ -188,6 +204,13 @@ impl FormatOptions {
     /// highly-interactive applications, this value should be decreased.
     pub fn seek_index_fill_period_ms(mut self, period: u16) -> Self {
         self.seek_index_fill_period_ms = period;
+        self
+    }
+
+    /// Provide a sidecar (companion) source for the container, e.g. the `.wvc` correction file of
+    /// a hybrid WavPack `.wv` file. See [`ExternalFormatData::sidecar`].
+    pub fn sidecar(mut self, source: Box<dyn crate::io::MediaSource>) -> Self {
+        self.external_data.sidecar = Some(SidecarSource::new(source));
         self
     }
 }
@@ -725,4 +748,10 @@ pub mod well_known {
     pub const FORMAT_ID_MKV: FormatId = FormatId(0x10c);
     /// Flash Video
     pub const FORMAT_ID_FLV: FormatId = FormatId(0x10d);
+    /// Musepack
+    pub const FORMAT_ID_MUSEPACK: FormatId = FormatId(0x10e);
+    /// Low Overhead Audio Stream (AAC in LATM)
+    pub const FORMAT_ID_LOAS: FormatId = FormatId(0x10f);
+    /// Audio Data Interchange Format (AAC)
+    pub const FORMAT_ID_ADIF: FormatId = FormatId(0x120);
 }

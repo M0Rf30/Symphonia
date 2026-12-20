@@ -41,13 +41,13 @@ impl SeekErrorKind {
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Error {
-    /// An IO error occured while reading, writing, or seeking the stream.
+    /// An IO error occurred while reading, writing, or seeking the stream.
     IoError(std::io::Error),
     /// The stream contained malformed data and could not be decoded or demuxed.
     DecodeError(&'static str),
     /// The stream could not be seeked.
     SeekError(SeekErrorKind),
-    /// An unsupported container or codec feature was encounted.
+    /// An unsupported container or codec feature was encountered.
     Unsupported(&'static str),
     /// A default or user-defined limit was reached while decoding or demuxing the stream. Limits
     /// are used to prevent denial-of-service attacks from malicious streams.
@@ -57,7 +57,7 @@ pub enum Error {
 }
 
 impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Error::IoError(ref err) => err.fmt(f),
             Error::DecodeError(msg) => {
@@ -80,9 +80,9 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {
-    fn cause(&self) -> Option<&dyn error::Error> {
-        match *self {
-            Error::IoError(ref err) => Some(err),
+    fn source(&self) -> Option<&(dyn error::Error + 'static)> {
+        match self {
+            Error::IoError(err) => Some(err),
             Error::DecodeError(_) => None,
             Error::SeekError(_) => None,
             Error::Unsupported(_) => None,
@@ -110,7 +110,7 @@ pub fn seek_error<T>(kind: SeekErrorKind) -> Result<T> {
     Err(Error::SeekError(kind))
 }
 
-/// Convenience function to create an unsupport feature error.
+/// Convenience function to create an unsupported feature error.
 pub fn unsupported_error<T>(feature: &'static str) -> Result<T> {
     Err(Error::Unsupported(feature))
 }

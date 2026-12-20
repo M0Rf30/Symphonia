@@ -99,6 +99,16 @@ pub enum Anchors {
     /// Supplemental anchors indicate that the format markers will first be scanned for at the
     /// anchor points, then from the beginning of the stream.
     Supplemental(&'static [u32]),
+    /// Trailing scan readers have no markers, and are not anchored to fixed offsets. Instead, the
+    /// probe instantiates the reader once while probing for trailing metadata, after all fixed
+    /// anchors have been probed, and the reader is itself responsible for locating (by seeking
+    /// relative to the end of the stream) and reading its metadata. The position of the stream when
+    /// the reader is instantiated is unspecified. A reader that does not find metadata should
+    /// return an error from `read_all`.
+    ///
+    /// This is intended for metadata that is appended to a stream but can't be found from a
+    /// fixed offset, such as an ID3v2 tag without a footer.
+    TrailingScan,
 }
 
 /// The probe match specification provides declarative information that is used by a `Probe` to
@@ -173,7 +183,7 @@ type ScoreFn = fn(ScopedStream<&mut MediaSourceStream<'_>>) -> Result<Score>;
 struct GenericProbeMatch {
     /// The match specification.
     spec: ProbeDataMatchSpec,
-    /// A function to assign a likelyhood score that the media source, readable with scoped access
+    /// A function to assign a likelihood score that the media source, readable with scoped access
     /// via. the provided stream, is the start of a metadate or container format
     score: ScoreFn,
     /// Format or metadata reader specific match information.
@@ -192,7 +202,59 @@ impl GenericProbeMatch {
             Anchors::Exclusive(_) => is_trailing_probe,
             // Matches with supplemental anchors should always be tested.
             Anchors::Supplemental(_) => true,
+            // Matches with a trailing scan have no markers, and are instantiated explicitly.
+            Anchors::TrailingScan => false,
         }
+    }
+}
+
+/// A short-lived, read-only view of a format or metadata reader registered with a [`Probe`].
+///
+/// Returned by [`Probe::formats`].
+#[derive(Copy, Clone)]
+pub struct RegisteredFormat<'a> {
+    spec: &'a ProbeDataMatchSpec,
+    specific: &'a ProbeMatch,
+    tier: Tier,
+}
+
+/// Basic information about a registered reader, common to both format and metadata readers.
+#[derive(Copy, Clone)]
+pub enum RegisteredFormatInfo<'a> {
+    /// The reader is a container `FormatReader`.
+    Format(&'a FormatInfo),
+    /// The reader is a `MetadataReader`.
+    Metadata(&'a MetadataInfo),
+}
+
+impl<'a> RegisteredFormat<'a> {
+    /// Returns basic information describing the registered reader.
+    pub fn info(&self) -> RegisteredFormatInfo<'a> {
+        match self.specific {
+            ProbeMatch::Format { info, .. } => RegisteredFormatInfo::Format(info),
+            ProbeMatch::Metadata { info, .. } => RegisteredFormatInfo::Metadata(info),
+        }
+    }
+
+    /// Returns `true` if this registration is for a container `FormatReader`.
+    pub fn is_format(&self) -> bool {
+        matches!(self.specific, ProbeMatch::Format { .. })
+    }
+
+    /// Returns the case-insensitive file extensions generally used by this format.
+    pub fn extensions(&self) -> &'static [&'static str] {
+        self.spec.extensions
+    }
+
+    /// Returns the case-insensitive MIME types generally used by this format.
+    pub fn mime_types(&self) -> &'static [&'static str] {
+        self.spec.mime_types
+    }
+
+    /// Returns the registration tier (preferred, standard, or fallback) this reader was
+    /// registered at.
+    pub fn tier(&self) -> Tier {
+        self.tier
     }
 }
 
@@ -255,8 +317,9 @@ pub trait ProbeableMetadata<'s>: MetadataReader + Scoreable {
 /// For example, the `Probe` cannot examine the extension or mime-type of the media because
 /// `MediaSourceStream` abstracts away such details. However, the embedder may have this information
 /// from a file path, HTTP header, email attachment metadata, etc. `Hint`s are optional, and won't
-/// lead the probe astray if they're wrong, but they may provide an informed initial guess and
-/// optimize the guessing process siginificantly especially as more formats are registered.
+/// lead the probe astray if they're wrong. A hint never excludes a reader, but when several
+/// readers in the same tier score equally for a stream, readers whose registered extensions or
+/// MIME types match the hint are preferred.
 #[derive(Clone, Debug, Default)]
 pub struct Hint {
     extension: Option<String>,
@@ -279,6 +342,23 @@ impl Hint {
     pub fn mime_type(&mut self, mime_type: &str) -> &mut Self {
         self.mime_type = Some(mime_type.to_owned());
         self
+    }
+
+    /// Returns `true` if the hinted extension or MIME type is one of those in `spec`.
+    ///
+    /// Extensions are compared case-insensitively, ignoring a leading dot. MIME types are compared
+    /// case-insensitively, ignoring any parameters (e.g., `; charset=utf-8`).
+    fn matches(&self, spec: &ProbeDataMatchSpec) -> bool {
+        let ext_match = self.extension.as_deref().is_some_and(|ext| {
+            let ext = ext.strip_prefix('.').unwrap_or(ext);
+            spec.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext))
+        });
+
+        ext_match
+            || self.mime_type.as_deref().is_some_and(|mime| {
+                let mime = mime.split(';').next().unwrap_or(mime).trim();
+                spec.mime_types.iter().any(|m| m.eq_ignore_ascii_case(mime))
+            })
     }
 }
 
@@ -316,6 +396,18 @@ pub struct Probe {
     standard: Vec<GenericProbeMatch>,
     fallback: Vec<GenericProbeMatch>,
     anchors: Vec<u32>,
+    /// Every marker a forward (non-trailing) scan can match, sorted. Checked against the bytes at
+    /// a bloom filter hit before running the per-tier reader search, which is far more expensive.
+    /// Without this, a marker prefix common in padding (e.g. MPEG-PS `00 00 01 BA` in runs of
+    /// zeros) sends every byte position through the full search.
+    forward_markers: Vec<&'static [u8]>,
+    /// For each distinct 2-byte prefix of `forward_markers`, sorted: the prefix and the index of
+    /// the first marker with it.
+    forward_prefixes: Vec<(u16, usize)>,
+    /// The most leading zero bytes of any of `forward_markers`, or `None` if a marker is all
+    /// zeros. Inside a run of zeros, a marker can then only start this many bytes before the end
+    /// of the run, so the rest of the run is skipped without testing each position.
+    zero_run_lookback: Option<u32>,
     opts: ProbeOptions,
 }
 
@@ -415,6 +507,29 @@ impl Probe {
             self.filter.insert(&prefix);
         }
 
+        if candidate.should_test(false) {
+            for &marker in candidate.spec.markers {
+                // Kept sorted so markers sharing leading bytes are contiguous (see
+                // `marker_follows`).
+                if let Err(at) = self.forward_markers.binary_search(&marker) {
+                    self.forward_markers.insert(at, marker);
+                }
+            }
+
+            self.forward_prefixes.clear();
+            for (i, marker) in self.forward_markers.iter().enumerate() {
+                let prefix = u16::from_be_bytes([marker[0], marker[1]]);
+                if self.forward_prefixes.last().is_none_or(|e| e.0 != prefix) {
+                    self.forward_prefixes.push((prefix, i));
+                }
+            }
+
+            self.zero_run_lookback = self.forward_markers.iter().try_fold(0, |max, marker| {
+                let zeros = marker.iter().take_while(|&&b| b == 0).count();
+                (zeros < marker.len()).then(|| max.max(zeros as u32))
+            });
+        }
+
         // Register at the desired tier.
         match tier {
             Tier::Preferred => self.preferred.push(candidate),
@@ -457,11 +572,35 @@ impl Probe {
                     return factory(mss, fmt_opts);
                 }
                 // If metadata was found, instantiate the metadata reader, read the metadata, and
-                // push it onto the metadata log.
+                // push it onto the metadata log. Metadata that fails to read (typically a marker
+                // that is a false match inside junk, padding or picture data) is skipped, and the
+                // scan resumes one byte past its marker instead of failing the whole probe.
                 ProbeMatch::Metadata { factory, .. } => {
+                    let marker_pos = mss.pos();
                     let mut reader = factory(mss, meta_opts)?;
-                    read_and_append_metadata(&mut reader, &mut fmt_opts)?;
+                    let result = read_and_append_metadata(&mut reader, &mut fmt_opts);
+                    let short_name = reader.metadata_info().short_name;
                     mss = reader.into_inner();
+
+                    if let Err(err) = result {
+                        if let Error::IoError(io) = &err {
+                            if io.kind() != std::io::ErrorKind::UnexpectedEof {
+                                return Err(err);
+                            }
+                        }
+
+                        warn!("skipping '{short_name}' metadata at {marker_pos}: {err}");
+
+                        let resume = marker_pos + 1;
+                        if mss.seek_buffered(resume) != resume {
+                            if !mss.is_seekable() {
+                                // The marker is gone from the buffer and cannot be sought back
+                                // to; resume from wherever the reader stopped.
+                                continue;
+                            }
+                            mss.seek(SeekFrom::Start(resume))?;
+                        }
+                    }
                 }
             }
         }
@@ -487,7 +626,7 @@ impl Probe {
         // Probe the anchor points.
         for anchor in self.anchors.iter().copied().map(u64::from) {
             // Skip anchor if the anchor offset exceeds the source length, or intersects the last
-            // read preceeds the end of the last successful read.
+            // read precedes the end of the last successful read.
             if anchor > end || end - anchor < last_reader_end {
                 debug!("skipping trailing metadata offset -{anchor}");
                 continue;
@@ -513,7 +652,7 @@ impl Probe {
                 mss.seek_buffered_rel(-2);
 
                 if let Some(ProbeMatch::Metadata { factory, .. }) =
-                    self.find_best_reader(&mut mss, true)?
+                    self.find_best_reader(&mut mss, true, &Hint::new())?
                 {
                     let mut reader = factory(mss, meta_opts)?;
 
@@ -524,7 +663,7 @@ impl Probe {
 
                     if !is_ok {
                         warn!(
-                            "skipping trailing '{}' metdata due to error while reading it",
+                            "skipping trailing '{}' metadata due to error while reading it",
                             reader.metadata_info().short_name
                         );
                     }
@@ -540,12 +679,32 @@ impl Probe {
             }
         }
 
+        // Run the readers that locate their own metadata at the end of the stream.
+        for desc in self.preferred.iter().chain(&self.standard).chain(&self.fallback) {
+            let (Anchors::TrailingScan, ProbeMatch::Metadata { info, factory }) =
+                (desc.anchors, desc.specific)
+            else {
+                continue;
+            };
+
+            trace!("scanning for trailing '{}' metadata", info.short_name);
+
+            let mut reader = factory(mss, meta_opts)?;
+
+            // Not finding any metadata is the common case, and is not noteworthy.
+            if let Err(err) = read_and_append_metadata(&mut reader, fmt_opts) {
+                debug!("no trailing '{}' metadata: {}", info.short_name, err);
+            }
+
+            mss = reader.into_inner();
+        }
+
         Ok(mss)
     }
 
     /// Scans the provided `MediaSourceStream` from the current position for the best next metadata
     /// or format reader. If a match is found, returns it.
-    fn next(&self, mss: &mut MediaSourceStream<'_>, _hint: &Hint) -> Result<ProbeMatch> {
+    fn next(&self, mss: &mut MediaSourceStream<'_>, hint: &Hint) -> Result<ProbeMatch> {
         let mut win = 0u16;
 
         let init_pos = mss.pos();
@@ -561,6 +720,28 @@ impl Probe {
                 break;
             }
 
+            // Zero padding is common between metadata and audio. Skip the inside of a run of zeros
+            // in a tight loop, then step back so that every position a marker could still start at
+            // is tested.
+            if win == 0 {
+                if let Some(lookback) = self.zero_run_lookback {
+                    let mut run = 0;
+                    while count + run < self.opts.max_probe_depth {
+                        match mss.read_byte() {
+                            Ok(0) => run += 1,
+                            Ok(_) => {
+                                mss.seek_buffered_rel(-1);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    let back = run.min(lookback);
+                    mss.seek_buffered_rel(-(back as isize));
+                    count += run - back;
+                }
+            }
+
             if count % 4096 == 0 {
                 debug!(
                     "searching for format marker... {}+{} / {} bytes",
@@ -569,13 +750,16 @@ impl Probe {
             }
 
             // Use the bloom filter to check if the the 2-byte window may be a prefix of a
-            // registered marker.
-            if self.filter.may_contain(&win.to_be_bytes()) {
+            // registered marker, then whether a registered marker follows in full. Only then run
+            // the reader search.
+            if self.filter.may_contain(&win.to_be_bytes())
+                && self.marker_follows(mss, win.to_be_bytes())
+            {
                 // Re-align the stream to the start of the marker.
                 mss.seek_buffered_rel(-2);
 
                 // Try to find the best matching format or metadata.
-                if let Some(probed) = self.find_best_reader(mss, false)? {
+                if let Some(probed) = self.find_best_reader(mss, false, hint)? {
                     warn_junk_bytes(mss.pos(), init_pos);
                     return Ok(probed);
                 }
@@ -597,11 +781,64 @@ impl Probe {
         unsupported_error("core (probe): no suitable format reader found")
     }
 
+    /// Returns `true` if the 2-byte `prefix` that was just read starts a forward-scan marker that
+    /// matches in full. The stream position is unchanged.
+    ///
+    /// This runs at every bloom filter hit, which is every byte of a zero run (due to the MPEG-PS
+    /// start code), so it must be cheap: the sorted markers are narrowed one byte at a time, and
+    /// most hits are rejected after reading a single byte.
+    fn marker_follows(&self, mss: &mut MediaSourceStream<'_>, prefix: [u8; 2]) -> bool {
+        // Markers sharing their first `n` bytes are contiguous in the sorted list, and a marker of
+        // length `n` sorts first among them.
+        let narrow = |live: &[&'static [u8]], n: usize, byte: u8| {
+            let lo = live.partition_point(|m| m[n] < byte);
+            let hi = live.partition_point(|m| m[n] <= byte);
+            (lo, hi)
+        };
+
+        let Ok(i) =
+            self.forward_prefixes.binary_search_by_key(&u16::from_be_bytes(prefix), |e| e.0)
+        else {
+            // A bloom filter false positive, or a prefix of trailing-only markers.
+            return false;
+        };
+        let lo = self.forward_prefixes[i].1;
+        let hi = self.forward_prefixes.get(i + 1).map_or(self.forward_markers.len(), |e| e.1);
+        let mut live = &self.forward_markers[lo..hi];
+
+        let mut n = 2;
+        let found = loop {
+            match live.first() {
+                None => break false,
+                Some(m) if m.len() == n => break true,
+                Some(_) => (),
+            }
+
+            let Ok(byte) = mss.read_byte()
+            else {
+                break false;
+            };
+
+            let (lo, hi) = narrow(live, n, byte);
+            live = &live[lo..hi];
+            n += 1;
+        };
+
+        mss.seek_buffered_rel(-((n - 2) as isize));
+        found
+    }
+
     /// Find the best reader.
+    ///
+    /// The first tier (preferred, then standard, then fallback) containing a supported reader
+    /// wins. Within that tier, the reader with the highest score is selected. Ties are resolved
+    /// in favour of readers whose extensions or MIME types match the `hint`, and then in favour of
+    /// the reader registered first.
     fn find_best_reader(
         &self,
-        mss: &mut MediaSourceStream,
+        mss: &mut MediaSourceStream<'_>,
         is_trailing: bool,
+        hint: &Hint,
     ) -> Result<Option<ProbeMatch>> {
         // Read upto a 16 byte window starting with the marker.
         let mut win = [0u8; 16];
@@ -610,30 +847,47 @@ impl Probe {
         // Re-align the stream to the start of the marker for scoring.
         mss.seek_buffered_rel(-(win_len as isize));
 
-        // TODO: Only pass &win[..win_len].
+        // Only the bytes actually read are candidates for a marker match.
+        let win = &win[..win_len];
 
         // Try to find a descriptor in the preferred tier.
         if let Some(inst) =
-            find_reader(mss, &self.preferred, win, self.opts.max_score_depth, is_trailing)?
+            find_reader(mss, &self.preferred, win, self.opts.max_score_depth, is_trailing, hint)?
         {
             return Ok(Some(inst));
         }
 
         // Try to find a descriptor in the standard tier.
         if let Some(inst) =
-            find_reader(mss, &self.standard, win, self.opts.max_score_depth, is_trailing)?
+            find_reader(mss, &self.standard, win, self.opts.max_score_depth, is_trailing, hint)?
         {
             return Ok(Some(inst));
         }
 
         // Try to find a descriptor in the fallback tier.
         if let Some(inst) =
-            find_reader(mss, &self.fallback, win, self.opts.max_score_depth, is_trailing)?
+            find_reader(mss, &self.fallback, win, self.opts.max_score_depth, is_trailing, hint)?
         {
             return Ok(Some(inst));
         }
 
         Ok(None)
+    }
+
+    /// Returns an allocation-free iterator over every format and metadata reader registered with
+    /// this `Probe`, across all registration tiers.
+    ///
+    /// The same reader may appear more than once if it was registered with multiple probe data
+    /// entries (e.g., separate entries for different marker sets), or if it was registered at
+    /// more than one tier. Callers that need a de-duplicated list should key on
+    /// [`RegisteredFormat::info`]'s `short_name`.
+    pub fn formats(&self) -> impl Iterator<Item = RegisteredFormat<'_>> {
+        self.preferred
+            .iter()
+            .map(|m| (Tier::Preferred, m))
+            .chain(self.standard.iter().map(|m| (Tier::Standard, m)))
+            .chain(self.fallback.iter().map(|m| (Tier::Fallback, m)))
+            .map(|(tier, m)| RegisteredFormat { spec: &m.spec, specific: &m.specific, tier })
     }
 }
 
@@ -641,7 +895,7 @@ fn read_and_append_metadata<'s>(
     reader: &mut Box<dyn MetadataReader + 's>,
     fmt_opts: &mut FormatOptions,
 ) -> Result<()> {
-    // Read all metadata and get a metdata revision.
+    // Read all metadata and get a metadata revision.
     let metadata = reader.read_all()?;
 
     debug!("appending '{}' metadata", reader.metadata_info().short_name);
@@ -665,23 +919,34 @@ fn read_and_append_metadata<'s>(
 }
 
 fn find_reader(
-    mss: &mut MediaSourceStream,
+    mss: &mut MediaSourceStream<'_>,
     descs: &[GenericProbeMatch],
-    win: [u8; 16],
+    win: &[u8],
     max_depth: u16,
     is_trailing: bool,
+    hint: &Hint,
 ) -> Result<Option<ProbeMatch>> {
     // Ensure the seekback buffer can satisfy the maximum amount of bytes a score operation may
     // consume.
     mss.ensure_seekback_buffer(usize::from(max_depth));
 
-    for desc in descs.iter().filter(|d| d.should_test(is_trailing)) {
+    // The highest score seen so far. Only a strictly higher score replaces it, so ties go to the
+    // candidate scored first: hinted candidates (first pass), then registration order.
+    let mut best: Option<(u8, ProbeMatch)> = None;
+
+    // Score candidates matching the hint first, then the rest.
+    let candidates = [true, false].into_iter().flat_map(|hinted| {
+        descs.iter().filter(move |d| d.should_test(is_trailing) && hint.matches(&d.spec) == hinted)
+    });
+
+    for desc in candidates {
         // If any format descriptor marker matches, then the format should be scored.
         let should_score = desc.spec.markers.iter().any(|marker| {
-            let is_match = win[0..marker.len()] == **marker;
+            // A marker longer than the bytes read (end of stream) cannot match.
+            let is_match = win.starts_with(marker);
 
             if is_match {
-                trace!("found the marker {:x?} @ {} bytes", &win[0..marker.len()], mss.pos());
+                trace!("found the marker {:x?} @ {} bytes", marker, mss.pos());
             }
 
             is_match
@@ -689,21 +954,26 @@ fn find_reader(
 
         // If a match is found, then score using the descriptor's score function.
         if should_score {
-            // If supported, return the instantiate.
             if let Score::Supported(score) = score(desc, mss, max_depth)? {
                 match &desc.specific {
                     ProbeMatch::Format { info, .. } => {
-                        debug!("selected format reader '{}' with score {}", info.short_name, score)
+                        debug!("format reader '{}' scored {}", info.short_name, score)
                     }
                     ProbeMatch::Metadata { info, .. } => {
-                        debug!(
-                            "selected metadata reader '{}' with score {}",
-                            info.short_name, score
-                        )
+                        debug!("metadata reader '{}' scored {}", info.short_name, score)
                     }
                 }
 
-                return Ok(Some(desc.specific));
+                if best.is_none_or(|(best_score, _)| score > best_score) {
+                    best = Some((score, desc.specific));
+                }
+
+                // No later candidate can beat the maximum score.
+                if score == u8::MAX {
+                    break;
+                }
+
+                continue;
             }
 
             match &desc.specific {
@@ -717,12 +987,23 @@ fn find_reader(
         }
     }
 
-    Ok(None)
+    if let Some((score, specific)) = best {
+        match &specific {
+            ProbeMatch::Format { info, .. } => {
+                debug!("selected format reader '{}' with score {}", info.short_name, score)
+            }
+            ProbeMatch::Metadata { info, .. } => {
+                debug!("selected metadata reader '{}' with score {}", info.short_name, score)
+            }
+        }
+    }
+
+    Ok(best.map(|(_, specific)| specific))
 }
 
 fn score(
     candidate: &GenericProbeMatch,
-    mss: &mut MediaSourceStream,
+    mss: &mut MediaSourceStream<'_>,
     max_depth: u16,
 ) -> Result<Score> {
     // Save the initial position to rewind back to after scoring is complete.
@@ -735,8 +1016,9 @@ fn score(
             // entire probe operation.
             Err(Error::IoError(err))
         }
-        Err(_) => {
+        Err(err) => {
             // All other errors are caught and return unsupported.
+            trace!("score function failed: {err}");
             Ok(Score::Unsupported)
         }
         result => result,
@@ -795,4 +1077,285 @@ macro_rules! support_metadata {
             anchors: $anchors,
         }
     };
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::formats::{FormatId, Metadata, Packet, SeekMode, SeekTo, SeekedTo, Track};
+    use crate::meta::MetadataLog;
+
+    struct DummyFormatReader;
+
+    impl Scoreable for DummyFormatReader {
+        fn score(_src: ScopedStream<&mut MediaSourceStream<'_>>) -> Result<Score> {
+            Ok(Score::Supported(255))
+        }
+    }
+
+    const DUMMY_FORMAT_INFO: FormatInfo =
+        FormatInfo { format: FormatId(0x1234), short_name: "dummy", long_name: "Dummy Format" };
+
+    impl<'s> ProbeableFormat<'s> for DummyFormatReader {
+        fn try_probe_new(
+            _mss: MediaSourceStream<'s>,
+            _opts: FormatOptions,
+        ) -> Result<Box<dyn FormatReader + 's>> {
+            unimplemented!("not exercised by the enumeration test")
+        }
+
+        fn probe_data() -> &'static [ProbeFormatData] {
+            &[ProbeFormatData {
+                spec: ProbeDataMatchSpec {
+                    extensions: &["dmy"],
+                    mime_types: &["application/x-dummy"],
+                    markers: &[b"DMY1"],
+                },
+                info: DUMMY_FORMAT_INFO,
+            }]
+        }
+    }
+
+    impl FormatReader for DummyFormatReader {
+        fn format_info(&self) -> &FormatInfo {
+            &DUMMY_FORMAT_INFO
+        }
+
+        fn media_info(&self) -> &crate::formats::MediaInfo {
+            unimplemented!()
+        }
+
+        fn metadata(&mut self) -> Metadata<'_> {
+            unimplemented!()
+        }
+
+        fn seek(&mut self, _mode: SeekMode, _to: SeekTo) -> Result<SeekedTo> {
+            unimplemented!()
+        }
+
+        fn tracks(&self) -> &[Track] {
+            &[]
+        }
+
+        fn next_packet(&mut self) -> Result<Option<Packet>> {
+            unimplemented!()
+        }
+
+        fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+        where
+            Self: 's,
+        {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn formats_enumerates_registered_readers() {
+        let mut probe = Probe::default();
+        probe.register_format::<DummyFormatReader>();
+
+        let found: Vec<_> = probe.formats().collect();
+        assert_eq!(found.len(), 1);
+
+        let reg = &found[0];
+        assert!(reg.is_format());
+        assert_eq!(reg.extensions(), &["dmy"]);
+        assert_eq!(reg.mime_types(), &["application/x-dummy"]);
+        assert!(matches!(reg.tier(), Tier::Standard));
+
+        match reg.info() {
+            RegisteredFormatInfo::Format(info) => assert_eq!(info.short_name, "dummy"),
+            RegisteredFormatInfo::Metadata(_) => panic!("expected a format registration"),
+        }
+    }
+
+    /// A format whose marker ends in zero bytes, which is what zero padding past the end of the
+    /// stream looks like to a marker comparison.
+    struct ZeroTailFormatReader;
+
+    impl Scoreable for ZeroTailFormatReader {
+        fn score(_src: ScopedStream<&mut MediaSourceStream<'_>>) -> Result<Score> {
+            Ok(Score::Supported(255))
+        }
+    }
+
+    impl<'s> ProbeableFormat<'s> for ZeroTailFormatReader {
+        fn try_probe_new(
+            _mss: MediaSourceStream<'s>,
+            _opts: FormatOptions,
+        ) -> Result<Box<dyn FormatReader + 's>> {
+            unimplemented!("not exercised by the marker test")
+        }
+
+        fn probe_data() -> &'static [ProbeFormatData] {
+            &[ProbeFormatData {
+                spec: ProbeDataMatchSpec {
+                    extensions: &[],
+                    mime_types: &[],
+                    markers: &[b"AB\0\0"],
+                },
+                info: FormatInfo { format: FormatId(0x4321), short_name: "zt", long_name: "ZT" },
+            }]
+        }
+    }
+
+    impl FormatReader for ZeroTailFormatReader {
+        fn format_info(&self) -> &FormatInfo {
+            unimplemented!()
+        }
+
+        fn media_info(&self) -> &crate::formats::MediaInfo {
+            unimplemented!()
+        }
+
+        fn metadata(&mut self) -> Metadata<'_> {
+            unimplemented!()
+        }
+
+        fn seek(&mut self, _mode: SeekMode, _to: SeekTo) -> Result<SeekedTo> {
+            unimplemented!()
+        }
+
+        fn tracks(&self) -> &[Track] {
+            &[]
+        }
+
+        fn next_packet(&mut self) -> Result<Option<Packet>> {
+            unimplemented!()
+        }
+
+        fn into_inner<'s>(self: Box<Self>) -> MediaSourceStream<'s>
+        where
+            Self: 's,
+        {
+            unimplemented!()
+        }
+    }
+
+    fn best_reader_short_name(bytes: &'static [u8]) -> Option<&'static str> {
+        let mut probe = Probe::default();
+        probe.register_format::<ZeroTailFormatReader>();
+
+        let source = std::io::Cursor::new(bytes);
+        let mut mss = MediaSourceStream::new(Box::new(source), Default::default());
+
+        match probe.find_best_reader(&mut mss, false, &Hint::new()).unwrap() {
+            Some(ProbeMatch::Format { info, .. }) => Some(info.short_name),
+            Some(ProbeMatch::Metadata { .. }) => panic!("unexpected metadata match"),
+            None => None,
+        }
+    }
+
+    #[test]
+    fn find_best_reader_matches_full_marker() {
+        assert_eq!(best_reader_short_name(b"AB\0\0rest of the stream"), Some("zt"));
+        assert_eq!(best_reader_short_name(b"AB\0\0"), Some("zt"));
+    }
+
+    #[test]
+    fn find_best_reader_does_not_match_marker_past_end_of_stream() {
+        // The stream ends inside the marker. The unread tail of the window must not be mistaken
+        // for the marker's zero bytes.
+        assert_eq!(best_reader_short_name(b"AB"), None);
+        assert_eq!(best_reader_short_name(b"AB\0"), None);
+    }
+
+    fn candidate(
+        name: &'static str,
+        exts: &'static [&'static str],
+        mimes: &'static [&'static str],
+        score: ScoreFn,
+    ) -> GenericProbeMatch {
+        GenericProbeMatch {
+            spec: ProbeDataMatchSpec { extensions: exts, mime_types: mimes, markers: &[b"SC"] },
+            score,
+            specific: ProbeMatch::Format {
+                info: FormatInfo { format: FormatId(0x5555), short_name: name, long_name: name },
+                factory: |_, _| crate::errors::unsupported_error("not instantiated"),
+            },
+            anchors: Anchors::None,
+        }
+    }
+
+    fn pick(probe: &Probe, hint: &Hint) -> Option<&'static str> {
+        let source = std::io::Cursor::new(b"SC rest of the stream");
+        let mut mss = MediaSourceStream::new(Box::new(source), Default::default());
+
+        match probe.find_best_reader(&mut mss, false, hint).unwrap() {
+            Some(ProbeMatch::Format { info, .. }) => Some(info.short_name),
+            Some(ProbeMatch::Metadata { .. }) => panic!("unexpected metadata match"),
+            None => None,
+        }
+    }
+
+    fn score_100(_: ScopedStream<&mut MediaSourceStream<'_>>) -> Result<Score> {
+        Ok(Score::Supported(100))
+    }
+
+    fn score_200(_: ScopedStream<&mut MediaSourceStream<'_>>) -> Result<Score> {
+        Ok(Score::Supported(200))
+    }
+
+    fn score_none(_: ScopedStream<&mut MediaSourceStream<'_>>) -> Result<Score> {
+        Ok(Score::Unsupported)
+    }
+
+    #[test]
+    fn best_score_in_tier_wins_over_registration_order() {
+        let mut probe = Probe::default();
+        probe.register(Tier::Standard, candidate("low", &[], &[], score_100));
+        probe.register(Tier::Standard, candidate("unsupported", &[], &[], score_none));
+        probe.register(Tier::Standard, candidate("high", &[], &[], score_200));
+
+        assert_eq!(pick(&probe, &Hint::new()), Some("high"));
+    }
+
+    #[test]
+    fn equal_scores_resolve_to_first_registered() {
+        let mut probe = Probe::default();
+        probe.register(Tier::Standard, candidate("a", &["a"], &[], score_100));
+        probe.register(Tier::Standard, candidate("b", &["b"], &[], score_100));
+
+        assert_eq!(pick(&probe, &Hint::new()), Some("a"));
+    }
+
+    #[test]
+    fn a_higher_tier_wins_regardless_of_score() {
+        let mut probe = Probe::default();
+        probe.register(Tier::Fallback, candidate("fallback", &[], &[], score_200));
+        probe.register(Tier::Standard, candidate("standard", &[], &[], score_100));
+
+        assert_eq!(pick(&probe, &Hint::new()), Some("standard"));
+    }
+
+    #[test]
+    fn hint_breaks_score_ties_but_does_not_override_scores() {
+        let mut probe = Probe::default();
+        probe.register(Tier::Standard, candidate("a", &["aa"], &["audio/a"], score_100));
+        probe.register(Tier::Standard, candidate("b", &["bb"], &["audio/b"], score_100));
+        probe.register(Tier::Standard, candidate("c", &["cc"], &[], score_200));
+
+        let mut hint = Hint::new();
+        hint.with_extension(".BB");
+        assert_eq!(pick(&probe, &hint), Some("c"));
+
+        let mut probe = Probe::default();
+        probe.register(Tier::Standard, candidate("a", &["aa"], &["audio/a"], score_100));
+        probe.register(Tier::Standard, candidate("b", &["bb"], &["audio/b"], score_100));
+
+        assert_eq!(pick(&probe, &hint), Some("b"));
+
+        let mut hint = Hint::new();
+        hint.mime_type("Audio/B; codecs=x");
+        assert_eq!(pick(&probe, &hint), Some("b"));
+
+        let mut hint = Hint::new();
+        hint.with_extension("zz");
+        assert_eq!(pick(&probe, &hint), Some("a"));
+    }
+
+    // Silence unused-import warnings for items only referenced through the dummy impl.
+    #[allow(dead_code)]
+    fn _assert_metadata_log_type(_: &MetadataLog) {}
 }

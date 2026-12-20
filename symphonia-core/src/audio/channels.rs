@@ -107,6 +107,12 @@ bitflags! {
         ///
         /// Apple calls this channel "right wide".
         const FRONT_RIGHT_WIDE    = 1 << 25;
+        /// Surround-direct left channel.
+        ///
+        /// Dolby TrueHD calls this channel "LRsd". It is distinct from the side channels.
+        const SURROUND_DIRECT_LEFT  = 1 << 26;
+        /// Surround-direct right channel.
+        const SURROUND_DIRECT_RIGHT = 1 << 27;
     }
 }
 
@@ -151,8 +157,8 @@ impl Position {
 
 const POSITION_NAMES: &[&str; 28] = &[
     "FL", "FR", "FC", "LFE1", "RL", "RR", "FLC", "FRC", "RC", "SL", "SR", "TC", "TFL", "TFC",
-    "TFR", "TRL", "TRC", "TRR", "LFE2", "TSL", "TSR", "BFC", "BFL", "BFR", "FLW", "FRW", "RLC",
-    "RRC",
+    "TFR", "TRL", "TRC", "TRR", "LFE2", "TSL", "TSR", "BFC", "BFL", "BFR", "FLW", "FRW", "SDL",
+    "SDR",
 ];
 
 impl std::fmt::Display for Position {
@@ -274,7 +280,7 @@ impl From<AmbisonicBFormat> for ChannelLabel {
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Channels {
-    /// Channels are assigned explict speaker positions. A bit set to 1 indicates that the
+    /// Channels are assigned explicit speaker positions. A bit set to 1 indicates that the
     /// corresponding channel position is present.
     Positioned(Position),
     /// Channels 0 to the specified count (0..count) are discrete and independent channels.
@@ -328,6 +334,11 @@ impl Channels {
 
         match self {
             Channels::Positioned(positions) => {
+                // The position must be a member of the set.
+                if !positions.contains(pos) {
+                    return None;
+                }
+
                 // A channel position mask containing all positions that trail the selected
                 // position.
                 let trailing = positions.bits() & (pos.bits() - 1);
@@ -1254,4 +1265,20 @@ pub mod layouts {
     /// * Rear right
     /// * Low-frequency effects
     pub const CHANNEL_LAYOUT_OGG_7P1: Channels = CHANNEL_LAYOUT_7P1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Channels, Position};
+
+    #[test]
+    fn verify_canonical_index_for_positioned_channel() {
+        let ch =
+            Channels::Positioned(Position::FRONT_LEFT | Position::FRONT_RIGHT | Position::LFE1);
+
+        assert_eq!(ch.get_canonical_index_for_positioned_channel(Position::FRONT_LEFT), Some(0));
+        assert_eq!(ch.get_canonical_index_for_positioned_channel(Position::LFE1), Some(2));
+        // Not in the set: must not alias another channel.
+        assert_eq!(ch.get_canonical_index_for_positioned_channel(Position::FRONT_CENTER), None);
+    }
 }

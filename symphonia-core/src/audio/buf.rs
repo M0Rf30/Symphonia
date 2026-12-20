@@ -33,7 +33,7 @@ const MAX_STACK_PLANE_SLICES: usize = 8; // Upto 7.1 audio.
 /// be manually requested.
 ///
 /// `AudioBuffer` stores each audio channel in separate audio planes. An audio plane is a
-/// continguous vector of audio samples. The samples across all audio planes at any one particular
+/// contiguous vector of audio samples. The samples across all audio planes at any one particular
 /// index form an audio frame. The order of audio planes, and thus the order of samples in an
 /// audio frame, is a canonical order based on the channels mask.
 ///
@@ -49,7 +49,7 @@ const MAX_STACK_PLANE_SLICES: usize = 8; // Upto 7.1 audio.
 ///     channel order. The audio buffer may be indexed by a position mask containing exactly one
 ///     position, or a canonical index.
 ///   * If [`Channels::Discrete`](super::Channels::Discrete), the total number of discrete channels
-///     (`n`) is specified. The audio buffer contains one audio plane for discrete channel indicies
+///     (`n`) is specified. The audio buffer contains one audio plane for discrete channel indices
 ///     `0..n`. The buffer may be indexed by a discrete channel index, `i`, in the range `0..n`.
 ///   * If [`Channels::Ambisonic`](super::Channels::Ambisonic), the Ambisonic order (`n`) is
 ///     specified. The audio buffer contains `m = (1 + n) ^ 2` audio planes, one for each Ambisonic
@@ -63,7 +63,7 @@ const MAX_STACK_PLANE_SLICES: usize = 8; // Upto 7.1 audio.
 ///
 /// ## Realtime Safety
 ///
-/// Unless explictly noted, `AudioBuffer` never allocates after instantiation.
+/// Unless explicitly noted, `AudioBuffer` never allocates after instantiation.
 #[derive(Clone, Default)]
 pub struct AudioBuffer<S: Sample> {
     spec: AudioSpec,
@@ -81,7 +81,8 @@ impl<S: Sample> AudioBuffer<S> {
         // As a matter of practicality, it is not possible to allocate more than usize::MAX bytes
         // of audio samples.
         assert!(
-            capacity <= (usize::MAX / (std::mem::size_of::<S>() * num_channels)),
+            num_channels == 0
+                || capacity <= (usize::MAX / (std::mem::size_of::<S>() * num_channels)),
             "capacity too large"
         );
 
@@ -163,7 +164,7 @@ impl<S: Sample> AudioBuffer<S> {
 
         for (dst, src) in self.planes.iter_mut().zip(src.iter_planes()) {
             // Dispatch to a common helper function.
-            copy_to_slice(&src[start..end], &mut dst[start..end]);
+            copy_to_slice(src, &mut dst[start..end]);
         }
 
         // Commit appended frames.
@@ -610,5 +611,41 @@ impl<'a, S: Sample> Deref for MutableAudioPlaneSlices<'a, S> {
 impl<S: Sample> DerefMut for MutableAudioPlaneSlices<'_, S> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.planes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AudioBuffer;
+    use crate::audio::{Audio, AudioMut, AudioSpec, Channels};
+
+    #[test]
+    fn verify_append_to_non_empty_buffer() {
+        let spec = AudioSpec::new(44100, Channels::Discrete(2));
+
+        let mut src = AudioBuffer::<f32>::new(spec.clone(), 4);
+        src.resize_with_silence(2);
+        src.slice_mut(..).iter_planes_mut().for_each(|p| {
+            p[0] = 0.5;
+            p[1] = -0.5;
+        });
+
+        let mut dst = AudioBuffer::<f32>::new(spec, 4);
+        dst.append(&src);
+        dst.append(&src);
+
+        assert_eq!(dst.frames(), 4);
+        for plane in dst.iter_planes() {
+            assert_eq!(plane, &[0.5, -0.5, 0.5, -0.5]);
+        }
+    }
+
+    #[test]
+    fn verify_new_with_zero_channels() {
+        let buf = AudioBuffer::<f32>::new(AudioSpec::new(44100, Channels::Discrete(0)), 16);
+        assert!(buf.is_unused());
+
+        let buf = AudioBuffer::<f32>::new(AudioSpec::new(44100, Channels::None), 0);
+        assert!(buf.is_unused());
     }
 }

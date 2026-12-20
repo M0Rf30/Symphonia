@@ -27,12 +27,16 @@ mod buf_reader;
 mod media_source_stream;
 mod monitor_stream;
 mod scoped_stream;
+mod sync;
+mod varint;
 
 pub use bit::*;
 pub use buf_reader::BufReader;
 pub use media_source_stream::{MediaSourceStream, MediaSourceStreamOptions};
 pub use monitor_stream::{Monitor, MonitorStream};
 pub use scoped_stream::ScopedStream;
+pub use sync::read_until_sync;
+pub use varint::read_base128_be_u64;
 
 /// `MediaSource` is a composite trait of [`std::io::Read`] and [`std::io::Seek`]. A source *must*
 /// implement this trait to be used by [`MediaSourceStream`].
@@ -560,7 +564,7 @@ where
         // length.
         next_max_read_len = (2 * next_max_read_len).min(ABS_MAX_READ_LEN);
 
-        // Try to reserve memory for the amount being read. Return an error instead of panicing.
+        // Try to reserve memory for the amount being read. Return an error instead of panicking.
         // Use try_reserve_exact as an optimistic optimization for the single iteration case (the
         // vast majority of cases). If the underlying buffer is the exact size of the read, then
         // the implicit shrink_to_fit operation in into_boxed_slice should be a no-op.
