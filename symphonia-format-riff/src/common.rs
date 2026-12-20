@@ -7,23 +7,40 @@
 
 /// `PacketInfo` helps to simulate packetization over a number of blocks of data.
 /// In case the codec is blockless the block size equals one full audio frame in bytes.
+use std::io;
 use std::marker::PhantomData;
 use std::num::NonZero;
 
 use symphonia_core::audio::Channels;
+use symphonia_core::codecs::audio::well_known::CODEC_ID_G729;
+use symphonia_core::codecs::audio::well_known::CODEC_ID_MSN_SIREN;
 use symphonia_core::codecs::audio::well_known::{
-    CODEC_ID_ADPCM_IMA_WAV, CODEC_ID_ADPCM_MS, CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE,
-    CODEC_ID_PCM_F64BE, CODEC_ID_PCM_F64LE,
+    CODEC_ID_ADPCM_CT, CODEC_ID_ADPCM_G722, CODEC_ID_ADPCM_G726, CODEC_ID_ADPCM_G726LE,
+    CODEC_ID_ADPCM_IMA_DK3, CODEC_ID_ADPCM_IMA_DK4, CODEC_ID_ADPCM_IMA_OKI, CODEC_ID_ADPCM_IMA_QT,
+    CODEC_ID_ADPCM_IMA_WAV, CODEC_ID_ADPCM_IMA_WS, CODEC_ID_ADPCM_IMA_XBOX, CODEC_ID_ADPCM_MS,
+    CODEC_ID_ADPCM_YAMAHA, CODEC_ID_GSM, CODEC_ID_GSM_MS, CODEC_ID_MACE3, CODEC_ID_MACE6,
+    CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64BE, CODEC_ID_PCM_F64LE,
+    CODEC_ID_TRUESPEECH,
+};
+use symphonia_core::codecs::audio::well_known::{
+    CODEC_ID_ATRAC3, CODEC_ID_ATRAC3PLUS, CODEC_ID_ATRAC9,
+};
+use symphonia_core::codecs::audio::well_known::{CODEC_ID_IAC, CODEC_ID_IMC};
+use symphonia_core::codecs::audio::well_known::{
+    CODEC_ID_WMALOSSLESS, CODEC_ID_WMAPRO, CODEC_ID_WMAV1, CODEC_ID_WMAV2,
 };
 use symphonia_core::codecs::audio::{AudioCodecId, AudioCodecParameters};
-use symphonia_core::errors::{Result, decode_error};
+use symphonia_core::errors::{Error, Result, SeekErrorKind, decode_error, unsupported_error};
 use symphonia_core::formats::prelude::*;
-use symphonia_core::io::{MediaSourceStream, ReadBytes};
+use symphonia_core::io::{MediaSourceStream, ReadBytes, ScopedStream};
+use symphonia_core::meta::MetadataRevision;
+use symphonia_metadata::embedded::riff;
 
 use log::{debug, info};
 
 pub enum ByteOrder {
     LittleEndian,
+    #[cfg_attr(not(feature = "aiff"), allow(dead_code))]
     BigEndian,
 }
 
@@ -35,6 +52,14 @@ const MAX_FRAMES_PER_PACKET: NonZero<u64> = NonZero::new(1152).unwrap();
 /// enumeration
 pub trait ParseChunkTag: Sized {
     fn parse_tag(tag: [u8; 4], len: u32) -> Option<Self>;
+
+    /// Returns true if a chunk with the given tag is authoritative over the length of its parent
+    /// chunk. Writers commonly get the parent length wrong (e.g., by omitting the size of the
+    /// header of the audio data chunk). If such a chunk overruns the parent, the parent length is
+    /// ignored rather than rejecting the stream.
+    fn overrides_parent_len(_tag: [u8; 4]) -> bool {
+        false
+    }
 }
 
 pub enum NullChunks {}
@@ -101,11 +126,23 @@ impl<T: ParseChunkTag> ChunksReader<T> {
                 // Warning: The formulation of this conditional is critical because chunk_len is an
                 // untrusted input, it may overflow when if added to anything.
                 if len - self.consumed < u64::from(chunk_len) {
-                    debug!(
-                        "chunk length of {} exceeds parent (list) chunk length",
-                        String::from_utf8_lossy(&tag)
-                    );
-                    return decode_error("riff: chunk length exceeds parent (list) chunk length");
+                    if T::overrides_parent_len(tag) {
+                        debug!(
+                            "chunk length of {} exceeds parent chunk length, ignoring the parent \
+                             chunk length",
+                            String::from_utf8_lossy(&tag)
+                        );
+                        self.len = None;
+                    }
+                    else {
+                        debug!(
+                            "chunk length of {} exceeds parent (list) chunk length",
+                            String::from_utf8_lossy(&tag)
+                        );
+                        return decode_error(
+                            "riff: chunk length exceeds parent (list) chunk length",
+                        );
+                    }
                 }
             }
 
@@ -152,6 +189,7 @@ pub trait ParseChunk: Sized {
     fn parse<B: ReadBytes>(reader: &mut B, tag: [u8; 4], len: u32) -> Result<Self>;
 
     /// Parse the chunk and discard any unread data in the chunk.
+    #[cfg_attr(not(feature = "aiff"), allow(dead_code))]
     fn parse_and_skip_unread<B: ReadBytes>(reader: &mut B, tag: [u8; 4], len: u32) -> Result<Self> {
         let pos = reader.pos();
         let result = Self::parse(reader, tag, len);
@@ -184,6 +222,7 @@ impl<P: ParseChunk> ChunkParser<P> {
         P::parse(reader, self.tag, self.len)
     }
 
+    #[cfg_attr(not(feature = "aiff"), allow(dead_code))]
     pub fn parse_and_skip_unread<B: ReadBytes>(&self, reader: &mut B) -> Result<P> {
         P::parse_and_skip_unread(reader, self.tag, self.len)
     }
@@ -197,6 +236,7 @@ pub enum FormatData {
     ALaw(FormatALaw),
     MuLaw(FormatMuLaw),
     Mpeg(FormatMpeg),
+    Es(FormatEs),
 }
 
 pub struct FormatPcm {
@@ -212,11 +252,15 @@ pub struct FormatPcm {
 
 impl FormatPcm {
     pub fn make_packet_info(&self) -> Result<PacketInfo> {
-        let num_channels = self.channels.count() as u16;
-        let frame_len = (self.bits_per_sample / 8) * num_channels;
-        PacketInfo::without_blocks(u32::from(frame_len))
+        let num_channels = self.channels.count() as u32;
+        let frame_len = u32::from(self.bits_per_sample / 8) * num_channels;
+        PacketInfo::without_blocks(frame_len)
     }
 }
+
+/// The most channels of the sample interleaved ADPCM codecs (G.722, G.726, Yamaha, Creative, OKI).
+/// It is the limit of `symphonia-codec-adpcm`.
+const ITU_MAX_CHANNELS: u16 = 8;
 
 pub struct FormatAdpcm {
     pub block_align: u16,
@@ -226,12 +270,15 @@ pub struct FormatAdpcm {
     pub channels: Channels,
     /// Codec ID.
     pub codec: AudioCodecId,
+    /// The format extension data following `cbSize` (WAVE only): for IMA ADPCM, the samples per
+    /// block; for MS ADPCM, the samples per block and coefficient table.
+    pub extra_data: Option<Box<[u8]>>,
 }
 
 impl FormatAdpcm {
     pub fn make_packet_info(&self) -> Result<PacketInfo> {
         let num_channels = self.channels.count() as u16;
-        let bits_per_frame = (self.bits_per_sample * num_channels) as u64;
+        let bits_per_frame = u64::from(self.bits_per_sample) * u64::from(num_channels);
 
         match self.codec {
             CODEC_ID_ADPCM_MS => {
@@ -248,13 +295,251 @@ impl FormatAdpcm {
                 if 4 * num_channels > self.block_align {
                     return decode_error("riff (adpcm_ima_wav): block align too small");
                 }
+
+                // Per channel, the samples are coded in chunks of (bytes, samples): 2 bit: (4, 16),
+                // 3 bit: (12, 32), 4 bit: (4, 8), 5 bit: (20, 32).
+                let (chunk_bytes, chunk_samples) = match self.bits_per_sample {
+                    2 => (4u64, 16u64),
+                    3 => (12, 32),
+                    4 => (4, 8),
+                    5 => (20, 32),
+                    _ => return decode_error("riff (adpcm_ima_wav): unsupported bits per sample"),
+                };
+                let data_len = u64::from(self.block_align - 4 * num_channels);
                 let frames_per_block =
-                    (8 * u64::from(self.block_align - 4 * num_channels)) / bits_per_frame + 1;
+                    (data_len / (chunk_bytes * u64::from(num_channels))) * chunk_samples + 1;
                 PacketInfo::with_blocks(self.block_align, frames_per_block)
             }
-            _ => unimplemented!("incomplete new adpcm codec"),
+            CODEC_ID_ADPCM_G726 | CODEC_ID_ADPCM_G726LE => {
+                // A bitstream of `bits_per_sample` bit codes. The codes of the channels alternate
+                // (sample interleaved), as FFmpeg does not decode more than one channel. 8 frames
+                // always make a whole number of bytes (`bits_per_sample` bytes per channel).
+                if num_channels == 0 || num_channels > ITU_MAX_CHANNELS {
+                    return unsupported_error("riff (adpcm_g726): too many channels");
+                }
+                PacketInfo::with_blocks(self.bits_per_sample * num_channels, 8)
+            }
+            CODEC_ID_ADPCM_YAMAHA | CODEC_ID_ADPCM_CT | CODEC_ID_ADPCM_IMA_OKI => {
+                // 4 bits per sample, the codes of the channels alternate. A byte holds 2 mono
+                // frames or 1 stereo frame; for more channels, `n` bytes hold 2 frames.
+                match num_channels {
+                    1 => PacketInfo::with_blocks(1, 2),
+                    2 => PacketInfo::with_blocks(1, 1),
+                    3..=ITU_MAX_CHANNELS => PacketInfo::with_blocks(num_channels, 2),
+                    _ => unsupported_error("riff (adpcm): too many channels"),
+                }
+            }
+            CODEC_ID_ADPCM_IMA_WS => match num_channels {
+                // A byte is 2 mono frames. Stereo bytes alternate between the channels, so 2 bytes
+                // are 2 frames.
+                1 => PacketInfo::with_blocks(1, 2),
+                2 => PacketInfo::with_blocks(2, 2),
+                _ => unsupported_error("riff (adpcm_ima_ws): only mono and stereo are supported"),
+            },
+            CODEC_ID_ADPCM_IMA_DK4 => {
+                // Per channel a 4-byte header holding the first frame, then 2 codes per byte.
+                if num_channels > 2 {
+                    return unsupported_error("riff (adpcm_ima_dk4): at most 2 channels");
+                }
+                // Don't allow underflow to occur.
+                if 4 * num_channels > self.block_align {
+                    return decode_error("riff (adpcm_ima_dk4): block align too small");
+                }
+                let data_len = u64::from(self.block_align - 4 * num_channels);
+                PacketInfo::with_blocks(
+                    self.block_align,
+                    1 + data_len * 2 / u64::from(num_channels),
+                )
+            }
+            CODEC_ID_ADPCM_IMA_DK3 => {
+                if num_channels != 2 {
+                    return unsupported_error("riff (adpcm_ima_dk3): only stereo is supported");
+                }
+                // A 16-byte header, then 3 codes (1.5 bytes) per 2 frames.
+                if self.block_align < 16 {
+                    return decode_error("riff (adpcm_ima_dk3): block align too small");
+                }
+                let data_len = u64::from(self.block_align - 16);
+                PacketInfo::with_blocks(self.block_align, data_len * 2 / 3 * 2)
+            }
+            CODEC_ID_ADPCM_IMA_XBOX => {
+                // Per channel a 4-byte header holding the first frame, then groups of 4 bytes (8
+                // codes). The last code of a block is not part of the output.
+                if num_channels > 2 {
+                    return unsupported_error("riff (adpcm_ima_xbox): at most 2 channels");
+                }
+                if 4 * num_channels > self.block_align {
+                    return decode_error("riff (adpcm_ima_xbox): block align too small");
+                }
+                let data_len = u64::from(self.block_align - 4 * num_channels);
+                PacketInfo::with_blocks(
+                    self.block_align,
+                    data_len / (4 * u64::from(num_channels)) * 8,
+                )
+            }
+            CODEC_ID_ADPCM_G722 => {
+                // One codeword (2 frames) per byte and channel; the codewords of the channels
+                // alternate.
+                if num_channels == 0 || num_channels > ITU_MAX_CHANNELS {
+                    return unsupported_error("riff (adpcm_g722): too many channels");
+                }
+                PacketInfo::with_blocks(num_channels, 2)
+            }
+            CODEC_ID_ADPCM_IMA_QT => {
+                // Every channel is an independent block of 64 frames and 34 bytes, and the blocks
+                // of all channels are stored consecutively.
+                if 34 * num_channels != self.block_align {
+                    return decode_error("riff (adpcm_ima_qt): invalid block align");
+                }
+                PacketInfo::with_blocks(self.block_align, 64)
+            }
+            CODEC_ID_MACE3 | CODEC_ID_MACE6 => {
+                // 6 frames per block; 2 (MACE 3:1) or 1 (MACE 6:1) bytes per channel.
+                let bytes_per_channel = if self.codec == CODEC_ID_MACE3 { 2 } else { 1 };
+                if bytes_per_channel * num_channels != self.block_align {
+                    return decode_error("riff (mace): invalid block align");
+                }
+                PacketInfo::with_blocks(self.block_align, 6)
+            }
+            CODEC_ID_WMAV1 | CODEC_ID_WMAV2 | CODEC_ID_WMAPRO | CODEC_ID_WMALOSSLESS => {
+                // A block is one packet of `nBlockAlign` bytes. The number of frames it yields
+                // varies with the bit reservoir, so the CBR average is used:
+                // `nBlockAlign * nSamplesPerSec / nAvgBytesPerSec`, from the `WAVEFORMATEX`.
+                let (Some(rate), Some(avg)) = (
+                    self.extra_data.as_deref().and_then(|d| d.get(4..8)),
+                    self.extra_data.as_deref().and_then(|d| d.get(8..12)),
+                )
+                else {
+                    return decode_error("riff (wma): missing waveformat");
+                };
+                let rate = u64::from(u32::from_le_bytes([rate[0], rate[1], rate[2], rate[3]]));
+                let avg = u64::from(u32::from_le_bytes([avg[0], avg[1], avg[2], avg[3]]));
+                if avg == 0 {
+                    return decode_error("riff (wma): invalid average byte rate");
+                }
+                let frames = (u64::from(self.block_align) * rate + avg / 2) / avg;
+                PacketInfo::with_blocks(self.block_align, frames.max(1))
+            }
+            CODEC_ID_TRUESPEECH => {
+                // Mono; every 32-byte frame holds 240 samples. A block holds one or more frames.
+                if num_channels != 1 {
+                    return unsupported_error("riff (truespeech): only mono is supported");
+                }
+                if self.block_align == 0 || self.block_align % 32 != 0 {
+                    return decode_error("riff (truespeech): invalid block align");
+                }
+                PacketInfo::with_blocks(self.block_align, u64::from(self.block_align / 32) * 240)
+            }
+            CODEC_ID_GSM => {
+                // GSM 06.10 full-rate: mono; every 33-byte block holds one 160-sample frame.
+                if num_channels != 1 {
+                    return unsupported_error("riff (gsm): only mono is supported");
+                }
+                if self.block_align == 0 || self.block_align % 33 != 0 {
+                    return decode_error("riff (gsm): invalid block align");
+                }
+                PacketInfo::with_blocks(self.block_align, u64::from(self.block_align / 33) * 160)
+            }
+            CODEC_ID_MSN_SIREN => {
+                // MSN Siren: mono; every 40-byte frame (16 kbps at 16 kHz) holds 320 samples. A
+                // wave block holds one or more of them.
+                if num_channels != 1 {
+                    return unsupported_error("riff (msn_siren): only mono is supported");
+                }
+                if self.block_align == 0 || self.block_align % 40 != 0 {
+                    return decode_error("riff (msn_siren): invalid block align");
+                }
+                PacketInfo::with_blocks(self.block_align, u64::from(self.block_align / 40) * 320)
+            }
+            CODEC_ID_GSM_MS => {
+                // Microsoft GSM 6.10: mono; every 65-byte block holds two 160-sample frames. A
+                // wave block holds one or more of them.
+                if num_channels != 1 {
+                    return unsupported_error("riff (gsm_ms): only mono is supported");
+                }
+                if self.block_align == 0 || self.block_align % 65 != 0 {
+                    return decode_error("riff (gsm_ms): invalid block align");
+                }
+                PacketInfo::with_blocks(self.block_align, u64::from(self.block_align / 65) * 320)
+            }
+            CODEC_ID_G729 => {
+                // Mono; every 10-byte frame holds 80 samples. A block holds one or more of them,
+                // or is a single 8-byte G.729 Annex D frame.
+                if num_channels != 1 {
+                    return unsupported_error("riff (g729): only mono is supported");
+                }
+                if self.block_align == 8 {
+                    PacketInfo::with_blocks(self.block_align, 80)
+                }
+                else if self.block_align != 0 && self.block_align % 10 == 0 {
+                    PacketInfo::with_blocks(self.block_align, u64::from(self.block_align / 10) * 80)
+                }
+                else {
+                    decode_error("riff (g729): invalid block align")
+                }
+            }
+            CODEC_ID_IMC | CODEC_ID_IAC => {
+                // Every channel is an independent 64-byte block of 256 frames; IMC is mono, IAC
+                // is mono or stereo. A packet holds one or more whole frames.
+                let max_channels = if self.codec == CODEC_ID_IMC { 1 } else { 2 };
+                if num_channels > max_channels {
+                    return unsupported_error("riff (imc): unsupported number of channels");
+                }
+                let frame_bytes = 64 * num_channels;
+                if self.block_align == 0 || self.block_align % frame_bytes != 0 {
+                    return decode_error("riff (imc): invalid block align");
+                }
+                let frames = u64::from(self.block_align / frame_bytes) * 256;
+                PacketInfo::with_blocks(self.block_align, frames)
+            }
+            CODEC_ID_ATRAC3 => {
+                // Every block is one frame of 1024 samples per channel. The decoder validates the
+                // block size against the extra data.
+                if self.block_align == 0 {
+                    return decode_error("riff (atrac3): invalid block align");
+                }
+                PacketInfo::with_blocks(self.block_align, 1024)
+            }
+            CODEC_ID_ATRAC3PLUS => {
+                // Every block is one frame of 2048 samples per channel.
+                if self.block_align == 0 {
+                    return decode_error("riff (atrac3plus): invalid block align");
+                }
+                PacketInfo::with_blocks(self.block_align, 2048)
+            }
+            CODEC_ID_ATRAC9 => {
+                // Every block is a superframe of one, two or four frames of 64, 128 or 256 samples
+                // per channel. The decoder validates the block size against the extra data.
+                let Some(samples) = self.extra_data.as_deref().and_then(atrac9_block_samples)
+                else {
+                    return decode_error("riff (atrac9): invalid extra data");
+                };
+                if self.block_align == 0 {
+                    return decode_error("riff (atrac9): invalid block align");
+                }
+                PacketInfo::with_blocks(self.block_align, samples)
+            }
+            _ => unsupported_error("riff: unsupported codec"),
         }
     }
+}
+
+/// Gets the number of samples per channel of an ATRAC9 block (superframe) from the 12-byte codec
+/// extra data: a little-endian version, the 0xfe magic byte, then the bit fields `sample rate
+/// index (4)`, `channel config (3)`, `reserved (1)`, `frame bytes - 1 (11)` and `log2 frames (2)`.
+fn atrac9_block_samples(extra: &[u8]) -> Option<u64> {
+    /// The log2 of the number of samples of a frame, for each sample rate index.
+    const FRAME_LOG2: [u8; 16] = [6, 6, 7, 7, 7, 8, 8, 8, 6, 6, 7, 7, 7, 8, 8, 8];
+
+    let &[_, _, _, _, 0xfe, b0, _, b2, ..] = extra
+    else {
+        return None;
+    };
+
+    let sri = usize::from(b0 >> 4);
+    let log2_frames = (b2 >> 3) & 0x3;
+
+    Some((1u64 << FRAME_LOG2[sri]) << log2_frames)
 }
 
 pub struct FormatIeeeFloat {
@@ -294,9 +579,9 @@ pub struct FormatExtensible {
 impl FormatExtensible {
     pub fn make_packet_info(&self) -> Result<PacketInfo> {
         // NOTE: This is only valid for compressed sub-types.
-        let num_channels = self.channels.count() as u16;
-        let frame_len = (self.bits_per_sample / 8) * num_channels;
-        PacketInfo::without_blocks(u32::from(frame_len))
+        let num_channels = self.channels.count() as u32;
+        let frame_len = u32::from(self.bits_per_sample / 8) * num_channels;
+        PacketInfo::without_blocks(frame_len)
     }
 }
 
@@ -340,6 +625,25 @@ impl FormatMpeg {
         // MPEG audio frames are variable-length and are packetized frame-by-frame directly from
         // the data chunk (see `wave::mpeg`), so the block-based packet model is not used for
         // framing. A unit block keeps the shared duration/seek helpers well-defined.
+        PacketInfo::without_blocks(1)
+    }
+}
+
+/// A compressed elementary stream (AC-3, E-AC-3, DTS) stored in the data chunk, either as raw
+/// frames or wrapped in IEC 61937 (S/PDIF) bursts.
+pub struct FormatEs {
+    /// Channel layout stated by the fmt chunk. Superseded by the layout in the stream itself.
+    pub channels: Channels,
+    /// Codec ID.
+    pub codec: AudioCodecId,
+    /// True if the format tag states that the payload is S/PDIF wrapped.
+    pub spdif: bool,
+}
+
+impl FormatEs {
+    pub fn make_packet_info(&self) -> Result<PacketInfo> {
+        // Frames are framed from the elementary stream (see `wave::es`), so the block-based
+        // packet model is not used. A unit block keeps the shared duration helpers well-defined.
         PacketInfo::without_blocks(1)
     }
 }
@@ -406,6 +710,22 @@ impl PacketInfo {
         ts.align_towards_zero(Duration::from(max_frames_per_packet))
             .expect("max_frames_per_packet is non-zero")
     }
+
+    /// Gets the absolute byte offset of the block containing the frame at `ts`, given the position
+    /// of the start of the data. `ts` is clamped to be non-negative, and is rounded down to the
+    /// start of its block.
+    ///
+    /// Note that the byte offset is a function of the number of *blocks* preceding the frame, not
+    /// the number of frames. For formats with more than one frame per block (e.g., ADPCM) the two
+    /// are not the same.
+    ///
+    /// Returns an out-of-range seek error if the offset does not fit in a `u64`.
+    pub fn get_seek_pos(&self, data_start_pos: u64, ts: Timestamp) -> Result<u64> {
+        (ts.get().max(0) as u64 / self.frames_per_block.get())
+            .checked_mul(self.block_size.get())
+            .and_then(|data_pos| data_start_pos.checked_add(data_pos))
+            .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))
+    }
 }
 
 pub fn next_packet(
@@ -437,13 +757,38 @@ pub fn next_packet(
         Err(_) => return Ok(None),
     };
 
-    let dur = Duration::from(blocks_per_packet * packet_info.frames_per_block.get());
     let pkt_len = blocks_per_packet * packet_info.block_size.get();
 
-    // Copy the frames.
-    let packet_buf = reader.read_boxed_slice(pkt_len as usize)?;
+    // Copy the frames. The data chunk length may be unknown (e.g., a stream with a length of
+    // 0xFFFFFFFF), or the stream may be shorter than the data chunk length claims (truncated
+    // file). Therefore, hitting the end of the stream while reading is not an error: it is the end
+    // of the stream. Only complete blocks are returned in a packet.
+    let mut packet_buf = Vec::new();
 
-    Ok(Some(Packet::new(0, pts, dur, packet_buf)))
+    packet_buf
+        .try_reserve_exact(pkt_len as usize)
+        .map_err(|_| Error::IoError(io::Error::from(io::ErrorKind::OutOfMemory)))?;
+
+    // Read directly into the spare capacity to avoid zero-filling the packet first.
+    match io::Read::read_to_end(&mut io::Read::take(&mut *reader, pkt_len), &mut packet_buf) {
+        Ok(_) => (),
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => (),
+        Err(err) => return Err(err.into()),
+    }
+
+    let blocks_read = packet_buf.len() as u64 / packet_info.block_size.get();
+
+    if blocks_read == 0 {
+        return Ok(None);
+    }
+
+    if blocks_read < blocks_per_packet {
+        packet_buf.truncate((blocks_read * packet_info.block_size.get()) as usize);
+    }
+
+    let dur = Duration::from(blocks_read * packet_info.frames_per_block.get());
+
+    Ok(Some(Packet::new(0, pts, dur, packet_buf.into_boxed_slice())))
 }
 
 /// TODO: format here refers to format chunk in Wave terminology, but the data being handled here is
@@ -464,7 +809,13 @@ pub fn append_format_params(
                 .with_channels(pcm.channels);
         }
         FormatData::Adpcm(adpcm) => {
-            codec_params.for_codec(adpcm.codec).with_channels(adpcm.channels);
+            codec_params
+                .for_codec(adpcm.codec)
+                .with_channels(adpcm.channels)
+                .with_bits_per_coded_sample(u32::from(adpcm.bits_per_sample));
+            if let Some(extra_data) = adpcm.extra_data {
+                codec_params.with_extra_data(extra_data);
+            }
         }
         FormatData::IeeeFloat(ieee) => {
             codec_params.for_codec(ieee.codec).with_channels(ieee.channels);
@@ -485,6 +836,9 @@ pub fn append_format_params(
         FormatData::Mpeg(mpeg) => {
             codec_params.for_codec(mpeg.codec).with_channels(mpeg.channels);
         }
+        FormatData::Es(es) => {
+            codec_params.for_codec(es.codec).with_channels(es.channels);
+        }
     }
 }
 
@@ -496,4 +850,65 @@ pub fn append_data_params(track: &mut Track, data_len: u64, packet_info: &Packet
     track.with_num_frames(num_frames);
     // Duration equals the number of frames because the timebase is always 1 / sample rate.
     track.with_duration(Duration::from(num_frames));
+}
+
+pub struct Id3Chunk {
+    pub metadata: MetadataRevision,
+}
+
+impl ParseChunk for Id3Chunk {
+    fn parse<B: ReadBytes>(reader: &mut B, _tag: [u8; 4], len: u32) -> Result<Self> {
+        // The tag must not be read past the end of the chunk.
+        let mut reader = ScopedStream::new(reader, u64::from(len));
+
+        let mut side_data = Vec::new();
+        let metadata = riff::read_riff_id3_chunk(&mut reader, &mut side_data)?;
+
+        // Skip any unread data in the chunk (e.g., padding).
+        reader.ignore()?;
+
+        Ok(Id3Chunk { metadata })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use symphonia_core::audio::Position;
+
+    use super::*;
+
+    #[test]
+    fn verify_unsupported_adpcm_codec_is_an_error() {
+        let fmt = FormatAdpcm {
+            block_align: 64,
+            bits_per_sample: 4,
+            channels: Channels::Positioned(Position::from_count(1).unwrap()),
+            codec: CODEC_ID_PCM_F32LE,
+            extra_data: None,
+        };
+        assert!(matches!(fmt.make_packet_info(), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn verify_seek_pos_overflow_is_out_of_range() {
+        let info = PacketInfo::with_blocks(u16::MAX, 1).unwrap();
+        assert_eq!(info.get_seek_pos(10, Timestamp::new(3)).unwrap(), 10 + 3 * 65535);
+        let err = info.get_seek_pos(0, Timestamp::new(i64::MAX)).unwrap_err();
+        assert!(matches!(err, Error::SeekError(SeekErrorKind::OutOfRange)));
+        let err = info.get_seek_pos(u64::MAX, Timestamp::new(1)).unwrap_err();
+        assert!(matches!(err, Error::SeekError(SeekErrorKind::OutOfRange)));
+    }
+
+    #[test]
+    fn verify_extensible_packet_info_does_not_overflow() {
+        // 8191 bytes per sample * 26 channels exceeds u16::MAX.
+        let ext = FormatExtensible {
+            bits_per_sample: 0xfff8,
+            valid_bits_per_sample: 0,
+            channels: Channels::Positioned(Position::from_count(26).unwrap()),
+            sub_format_guid: [0; 16],
+            codec: CODEC_ID_PCM_F32LE,
+        };
+        assert!(ext.make_packet_info().is_ok());
+    }
 }

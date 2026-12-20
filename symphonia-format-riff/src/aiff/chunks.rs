@@ -12,20 +12,22 @@ use std::sync::Arc;
 
 use log::debug;
 use symphonia_core::audio::{Channels, layouts};
+use symphonia_core::codecs::audio::AudioCodecId;
 use symphonia_core::codecs::audio::well_known::{
-    CODEC_ID_PCM_ALAW, CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F64BE, CODEC_ID_PCM_MULAW, CODEC_ID_PCM_S8,
-    CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S32BE,
+    CODEC_ID_ADPCM_G722, CODEC_ID_ADPCM_G726LE, CODEC_ID_ADPCM_IMA_QT, CODEC_ID_ADPCM_IMA_WS,
+    CODEC_ID_GSM, CODEC_ID_MACE3, CODEC_ID_MACE6, CODEC_ID_PCM_ALAW, CODEC_ID_PCM_F32BE,
+    CODEC_ID_PCM_F64BE, CODEC_ID_PCM_MULAW, CODEC_ID_PCM_S8, CODEC_ID_PCM_S16BE,
+    CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S24LE, CODEC_ID_PCM_S32BE,
     CODEC_ID_PCM_S32LE, CODEC_ID_PCM_U8,
 };
 use symphonia_core::errors::{Result, decode_error, unsupported_error};
 use symphonia_core::io::ReadBytes;
-use symphonia_core::meta::{MetadataRevision, StandardTag, Tag};
+use symphonia_core::meta::{StandardTag, Tag};
 use symphonia_core::util::text;
-use symphonia_metadata::embedded::riff;
 
 use crate::common::{
-    ChunkParser, FormatALaw, FormatData, FormatIeeeFloat, FormatMuLaw, FormatPcm, PacketInfo,
-    ParseChunk, ParseChunkTag,
+    ChunkParser, FormatALaw, FormatAdpcm, FormatData, FormatIeeeFloat, FormatMuLaw, FormatPcm,
+    Id3Chunk, PacketInfo, ParseChunk, ParseChunkTag,
 };
 
 use extended::Extended;
@@ -35,7 +37,6 @@ pub struct CommonChunk {
     /// The number of channels.
     pub num_channels: u16,
     /// The number of audio frames.
-    #[allow(dead_code)]
     pub num_sample_frames: u32,
     /// The sample size in bits.
     pub sample_size: u16,
@@ -78,43 +79,40 @@ impl CommonChunk {
         Ok(FormatData::MuLaw(FormatMuLaw { codec: CODEC_ID_PCM_MULAW, channels }))
     }
 
-    fn read_in24_fmt(bits_per_sample: u16, num_channels: u16) -> Result<FormatData> {
-        if bits_per_sample != 24 {
-            return decode_error("aifc: bits per sample invalid for in14");
-        }
+    /// Build a PCM format whose coded and valid sample widths are equal.
+    fn make_pcm_fmt(
+        bits_per_sample: u16,
+        num_channels: u16,
+        codec: AudioCodecId,
+    ) -> Result<FormatData> {
         let channels = map_aiff_channel_count(num_channels)?;
         Ok(FormatData::Pcm(FormatPcm {
             bits_per_sample,
             valid_bits_per_sample: bits_per_sample,
             channels,
-            codec: CODEC_ID_PCM_S24BE,
+            codec,
         }))
+    }
+
+    fn read_in24_fmt(bits_per_sample: u16, num_channels: u16) -> Result<FormatData> {
+        if bits_per_sample != 24 {
+            return decode_error("aifc: bits per sample invalid for in14");
+        }
+        Self::make_pcm_fmt(bits_per_sample, num_channels, CODEC_ID_PCM_S24BE)
     }
 
     fn read_in32_fmt(bits_per_sample: u16, num_channels: u16) -> Result<FormatData> {
         if bits_per_sample != 32 {
             return decode_error("aifc: bits per sample invalid for in32");
         }
-        let channels = map_aiff_channel_count(num_channels)?;
-        Ok(FormatData::Pcm(FormatPcm {
-            bits_per_sample,
-            valid_bits_per_sample: bits_per_sample,
-            channels,
-            codec: CODEC_ID_PCM_S32BE,
-        }))
+        Self::make_pcm_fmt(bits_per_sample, num_channels, CODEC_ID_PCM_S32BE)
     }
 
     fn read_23ni_fmt(bits_per_sample: u16, num_channels: u16) -> Result<FormatData> {
         if bits_per_sample != 32 {
             return decode_error("aifc: bits per sample invalid for 23ni");
         }
-        let channels = map_aiff_channel_count(num_channels)?;
-        Ok(FormatData::Pcm(FormatPcm {
-            bits_per_sample,
-            valid_bits_per_sample: bits_per_sample,
-            channels,
-            codec: CODEC_ID_PCM_S32LE,
-        }))
+        Self::make_pcm_fmt(bits_per_sample, num_channels, CODEC_ID_PCM_S32LE)
     }
 
     fn read_fl32_fmt(bits_per_sample: u16, num_channels: u16) -> Result<FormatData> {
@@ -135,34 +133,103 @@ impl CommonChunk {
         Ok(FormatData::IeeeFloat(FormatIeeeFloat { channels, codec: CODEC_ID_PCM_F64BE }))
     }
 
-    fn read_sowt_fmt(bits_per_sample: u16, num_channels: u16) -> Result<FormatData> {
-        let codec = match bits_per_sample {
-            16 => CODEC_ID_PCM_S16LE,
-            _ => return decode_error("aiff: bits per sample for sowt must be 16 bits"),
-        };
-
+    /// Apple QuickTime IMA 4:1 ADPCM (`ima4`). Each channel is coded as an independent 34-byte
+    /// block of 64 samples. The blocks of all channels are stored one after the other.
+    fn read_ima4_fmt(bits_per_sample: u16, num_channels: u16) -> Result<FormatData> {
+        if bits_per_sample != 16 {
+            debug!("bits per sample is not 16 for ima4 format");
+        }
         let channels = map_aiff_channel_count(num_channels)?;
-        Ok(FormatData::Pcm(FormatPcm {
+        let Some(block_align) = 34u16.checked_mul(num_channels)
+        else {
+            return decode_error("aiff: too many channels for ima4");
+        };
+        Ok(FormatData::Adpcm(FormatAdpcm {
+            block_align,
+            bits_per_sample: 4,
+            channels,
+            codec: CODEC_ID_ADPCM_IMA_QT,
+            extra_data: None,
+        }))
+    }
+
+    /// The AIFF-C codecs that FFmpeg's `ff_codec_aiff_tags` maps and whose frames need no extra
+    /// parameters: ITU-T G.722 (`G722`), G.726 (`G726`, always 5 bits per sample, little-endian
+    /// bit packing) and Westwood IMA ADPCM (`ADP4`). FFmpeg's `aiff_read_header` uses a block
+    /// align of 1 byte per channel for all of them.
+    fn read_headerless_adpcm_fmt(codec: AudioCodecId, num_channels: u16) -> Result<FormatData> {
+        let channels = map_aiff_channel_count(num_channels)?;
+        let bits_per_sample = match codec {
+            CODEC_ID_ADPCM_G726LE => 5,
+            CODEC_ID_ADPCM_G722 => 8,
+            _ => 4,
+        };
+        Ok(FormatData::Adpcm(FormatAdpcm {
+            block_align: num_channels,
             bits_per_sample,
-            valid_bits_per_sample: bits_per_sample,
             channels,
             codec,
+            extra_data: None,
         }))
+    }
+
+    /// GSM 06.10 full-rate (`GSM `): mono, 33-byte blocks of one 160-sample frame, as FFmpeg's
+    /// `aiff_read_header` sets up.
+    fn read_gsm_fmt(num_channels: u16) -> Result<FormatData> {
+        if num_channels != 1 {
+            return unsupported_error("aiff: gsm supports only 1 channel");
+        }
+        let channels = map_aiff_channel_count(num_channels)?;
+        Ok(FormatData::Adpcm(FormatAdpcm {
+            block_align: 33,
+            bits_per_sample: 0,
+            channels,
+            codec: CODEC_ID_GSM,
+            extra_data: None,
+        }))
+    }
+
+    /// Apple MACE 3:1 (`MAC3`) and 6:1 (`MAC6`). A block of 6 frames is 2 (MACE 3:1) or 1 (MACE
+    /// 6:1) bytes per channel, with the channels interleaved byte-wise.
+    fn read_mace_fmt(codec: AudioCodecId, num_channels: u16) -> Result<FormatData> {
+        let channels = map_aiff_channel_count(num_channels)?;
+        if num_channels > 2 {
+            return unsupported_error("aiff: mace supports at most 2 channels");
+        }
+        let bytes_per_channel = if codec == CODEC_ID_MACE3 { 2 } else { 1 };
+        Ok(FormatData::Adpcm(FormatAdpcm {
+            block_align: bytes_per_channel * num_channels,
+            bits_per_sample: 8,
+            channels,
+            codec,
+            extra_data: None,
+        }))
+    }
+
+    fn read_sowt_fmt(bits_per_sample: u16, num_channels: u16) -> Result<FormatData> {
+        // 'sowt' is the little-endian counterpart of 'twos'. QuickTime also uses it for 8, 24, and
+        // 32-bit integer PCM.
+        let codec = match bits_per_sample {
+            8 => CODEC_ID_PCM_S8,
+            16 => CODEC_ID_PCM_S16LE,
+            24 => CODEC_ID_PCM_S24LE,
+            32 => CODEC_ID_PCM_S32LE,
+            _ => return decode_error("aiff: bits per sample for sowt must be 8, 16, 24 or 32"),
+        };
+
+        Self::make_pcm_fmt(bits_per_sample, num_channels, codec)
     }
 
     fn read_twos_fmt(bits_per_sample: u16, num_channels: u16) -> Result<FormatData> {
         let codec = match bits_per_sample {
+            8 => CODEC_ID_PCM_S8,
             16 => CODEC_ID_PCM_S16BE,
-            _ => return decode_error("aiff: bits per sample for twos must be 16 bits"),
+            24 => CODEC_ID_PCM_S24BE,
+            32 => CODEC_ID_PCM_S32BE,
+            _ => return decode_error("aiff: bits per sample for twos must be 8, 16, 24 or 32"),
         };
 
-        let channels = map_aiff_channel_count(num_channels)?;
-        Ok(FormatData::Pcm(FormatPcm {
-            bits_per_sample,
-            valid_bits_per_sample: bits_per_sample,
-            channels,
-            codec,
-        }))
+        Self::make_pcm_fmt(bits_per_sample, num_channels, codec)
     }
 
     fn read_raw_fmt(bits_per_sample: u16, num_channels: u16) -> Result<FormatData> {
@@ -171,13 +238,7 @@ impl CommonChunk {
             _ => return decode_error("aiff: bits per sample for raw must be 8 bits"),
         };
 
-        let channels = map_aiff_channel_count(num_channels)?;
-        Ok(FormatData::Pcm(FormatPcm {
-            bits_per_sample,
-            valid_bits_per_sample: bits_per_sample,
-            channels,
-            codec,
-        }))
+        Self::make_pcm_fmt(bits_per_sample, num_channels, codec)
     }
 
     pub fn packet_info(&self) -> Result<PacketInfo> {
@@ -186,15 +247,10 @@ impl CommonChunk {
             FormatData::ALaw(alaw) => alaw.make_packet_info(),
             FormatData::MuLaw(mulaw) => mulaw.make_packet_info(),
             FormatData::IeeeFloat(ieee) => ieee.make_packet_info(),
-            FormatData::Extensible(_) => {
-                unsupported_error("aiff: packet info not implemented for format Extensible")
-            }
-            FormatData::Adpcm(_) => {
-                unsupported_error("aiff: packet info not implemented for format Adpcm")
-            }
-            FormatData::Mpeg(_) => {
-                unsupported_error("aiff: packet info not implemented for format Mpeg")
-            }
+            FormatData::Extensible(ext) => ext.make_packet_info(),
+            FormatData::Adpcm(adpcm) => adpcm.make_packet_info(),
+            FormatData::Mpeg(mpeg) => mpeg.make_packet_info(),
+            FormatData::Es(es) => es.make_packet_info(),
         }
     }
 }
@@ -245,11 +301,17 @@ impl fmt::Display for CommonChunk {
             FormatData::Extensible(_) => {
                 writeln!(f, "\tformat_data: Extensible DISPLAY UNSUPPORTED {{")?;
             }
-            FormatData::Adpcm(_) => {
-                writeln!(f, "\tformat_data: Adpcm DISPLAY UNSUPPORTED {{")?;
+            FormatData::Adpcm(ref adpcm) => {
+                writeln!(f, "\tformat_data: Adpcm {{")?;
+                writeln!(f, "\t\tblock_align: {},", adpcm.block_align)?;
+                writeln!(f, "\t\tchannels: {},", adpcm.channels)?;
+                writeln!(f, "\t\tcodec: {},", adpcm.codec)?;
             }
             FormatData::Mpeg(_) => {
                 writeln!(f, "\tformat_data: Mpeg DISPLAY UNSUPPORTED {{")?;
+            }
+            FormatData::Es(_) => {
+                writeln!(f, "\tformat_data: Es DISPLAY UNSUPPORTED {{")?;
             }
         };
 
@@ -289,6 +351,13 @@ impl CommonChunkParser for ChunkParser<CommonChunk> {
             b"fl64" | b"FL64" => CommonChunk::read_fl64_fmt(sample_size, num_channels),
             b"sowt" | b"SOWT" => CommonChunk::read_sowt_fmt(sample_size, num_channels),
             b"twos" | b"TWOS" => CommonChunk::read_twos_fmt(sample_size, num_channels),
+            b"ima4" | b"IMA4" => CommonChunk::read_ima4_fmt(sample_size, num_channels),
+            b"G722" => CommonChunk::read_headerless_adpcm_fmt(CODEC_ID_ADPCM_G722, num_channels),
+            b"G726" => CommonChunk::read_headerless_adpcm_fmt(CODEC_ID_ADPCM_G726LE, num_channels),
+            b"ADP4" => CommonChunk::read_headerless_adpcm_fmt(CODEC_ID_ADPCM_IMA_WS, num_channels),
+            b"GSM " => CommonChunk::read_gsm_fmt(num_channels),
+            b"MAC3" => CommonChunk::read_mace_fmt(CODEC_ID_MACE3, num_channels),
+            b"MAC6" => CommonChunk::read_mace_fmt(CODEC_ID_MACE6, num_channels),
             b"raw " | b"RAW " => CommonChunk::read_raw_fmt(sample_size, num_channels),
             _ => return unsupported_error("aifc: compression type not supported"),
         }?;
@@ -324,10 +393,9 @@ impl ParseChunk for SoundChunk {
         let offset = reader.read_be_u32()?;
         let block_size = reader.read_be_u32()?;
 
-        if block_size != 0 {
-            return unsupported_error("aiff: no support for aiff block-aligned data");
-        }
-
+        // A non-zero block size only states that the sound data is aligned to blocks of that size
+        // (with `offset` bytes of leading padding to achieve it). It does not change how the
+        // sample frames are laid out, so it can be ignored when reading.
         if offset > len - 8 {
             return decode_error("aiff: sound data offset too large");
         }
@@ -401,6 +469,20 @@ impl ParseChunk for AppSpecificChunk {
     }
 }
 
+/// A chunk without a defined meaning to the reader (`INST`, `MIDI`, `AESD`, `SAXL`) that is
+/// preserved verbatim.
+pub struct RawChunk {
+    pub ident: String,
+    pub data: Box<[u8]>,
+}
+
+impl ParseChunk for RawChunk {
+    fn parse<B: ReadBytes>(reader: &mut B, tag: [u8; 4], len: u32) -> Result<Self> {
+        let data = reader.read_boxed_slice_exact(len as usize)?;
+        Ok(RawChunk { ident: String::from_utf8_lossy(&tag).into_owned(), data })
+    }
+}
+
 pub struct CommentsChunk {
     pub comments: Vec<Comment>,
 }
@@ -425,6 +507,12 @@ impl ParseChunk for CommentsChunk {
             let len = reader.read_be_u16()?;
             let buf = reader.read_boxed_slice_exact(usize::from(len))?;
 
+            // The comment text is padded with a zero byte to an even length. The pad byte is not
+            // included in the count.
+            if len & 1 == 1 {
+                reader.read_byte()?;
+            }
+
             comments.push(Comment { timestamp, marker_id, text: decode_string(&buf) });
         }
 
@@ -444,10 +532,11 @@ impl ParseChunk for TextChunk {
 
         let std_tag = match &tag {
             b"NAME" => StandardTag::TrackTitle(value.clone()),
-            b"AUTH" => StandardTag::Encoder(value.clone()),
+            // The author chunk is the artist of the work.
+            b"AUTH" => StandardTag::Artist(value.clone()),
             b"(c) " => StandardTag::Copyright(value.clone()),
             b"ANNO" => StandardTag::Comment(value.clone()),
-            _ => unreachable!(),
+            _ => return decode_error("aiff: unknown text chunk"),
         };
 
         let tag_key = match str::from_utf8(&tag) {
@@ -460,24 +549,13 @@ impl ParseChunk for TextChunk {
     }
 }
 
-pub struct Id3Chunk {
-    pub metadata: MetadataRevision,
-}
-
-impl ParseChunk for Id3Chunk {
-    fn parse<B: ReadBytes>(reader: &mut B, _tag: [u8; 4], _len: u32) -> Result<Self> {
-        let mut side_data = Vec::new();
-        let metadata = riff::read_riff_id3_chunk(reader, &mut side_data)?;
-        Ok(Id3Chunk { metadata })
-    }
-}
-
 pub enum RiffAiffChunks {
     Common(ChunkParser<CommonChunk>),
     Sound(ChunkParser<SoundChunk>),
     Marker(ChunkParser<MarkerChunk>),
     AppSpecific(ChunkParser<AppSpecificChunk>),
     Comments(ChunkParser<CommentsChunk>),
+    Raw(ChunkParser<RawChunk>),
     Text(ChunkParser<TextChunk>),
     Id3(ChunkParser<Id3Chunk>),
 }
@@ -496,10 +574,13 @@ impl ParseChunkTag for RiffAiffChunks {
             b"MARK" => parser!(RiffAiffChunks::Marker, MarkerChunk, tag, len),
             b"APPL" => parser!(RiffAiffChunks::AppSpecific, AppSpecificChunk, tag, len),
             b"COMT" => parser!(RiffAiffChunks::Comments, CommentsChunk, tag, len),
+            b"INST" | b"MIDI" | b"AESD" | b"SAXL" => {
+                parser!(RiffAiffChunks::Raw, RawChunk, tag, len)
+            }
             b"NAME" | b"AUTH" | b"(c) " | b"ANNO" => {
                 parser!(RiffAiffChunks::Text, TextChunk, tag, len)
             }
-            b"ID3 " => parser!(RiffAiffChunks::Id3, Id3Chunk, tag, len),
+            b"ID3 " | b"id3 " => parser!(RiffAiffChunks::Id3, Id3Chunk, tag, len),
             _ => None,
         }
     }
@@ -516,8 +597,9 @@ fn read_sample_rate<B: ReadBytes>(reader: &mut B) -> Result<NonZero<u32>> {
         return decode_error("aiff: sample rate is not a real number");
     }
 
+    // Round to the nearest integer like FFmpeg: the rate of 22 kHz MACE files is 22254.5454 Hz.
     // Do not allow a 0 Hz sample rates.
-    let sample_rate = match NonZero::new(sample_rate_f64 as u32) {
+    let sample_rate = match NonZero::new(sample_rate_f64.round() as u32) {
         Some(sample_rate) => sample_rate,
         _ => return decode_error("aiff: sample rate cannot be 0"),
     };
@@ -549,7 +631,15 @@ fn read_pascal_string<B: ReadBytes>(reader: &mut B) -> Result<String> {
 
 fn decode_string(data: &[u8]) -> String {
     // Stop at a null-terminator. Control character usage is undefined in AIFF, so preserve them.
-    text::decode_iso8859_1_lossy(data).take_while(text::filter::not_null).collect()
+    let data = data.split(|&b| b == 0).next().unwrap_or_default();
+
+    // The AIFF specification defines text as ASCII, but modern taggers (e.g., ffmpeg) write UTF-8.
+    // Latin-1 text is not valid UTF-8 in practice, so try UTF-8 first and only fall back to Latin-1
+    // if the text is not valid UTF-8.
+    match str::from_utf8(data) {
+        Ok(text) => text.to_string(),
+        Err(_) => text::decode_iso8859_1_lossy(data).collect(),
+    }
 }
 
 fn map_aiff_channel_count(count: u16) -> Result<Channels> {
@@ -563,4 +653,50 @@ fn map_aiff_channel_count(count: u16) -> Result<Channels> {
         _ => Channels::Discrete(count),
     };
     Ok(channels)
+}
+
+#[cfg(test)]
+mod tests {
+    use symphonia_core::io::BufReader;
+
+    use super::*;
+
+    #[test]
+    fn text_is_decoded_as_utf8_with_latin1_fallback() {
+        // UTF-8, as written by modern taggers.
+        assert_eq!(
+            decode_string("T\u{e9}st T\u{ed}tle \u{65e5}\u{672c}".as_bytes()),
+            "T\u{e9}st T\u{ed}tle \u{65e5}\u{672c}"
+        );
+        // Not valid UTF-8, so Latin-1.
+        assert_eq!(decode_string(b"T\xe9st"), "T\u{e9}st");
+        // Terminated at the first NUL.
+        assert_eq!(decode_string(b"abc\0def"), "abc");
+        assert_eq!(decode_string(b""), "");
+    }
+
+    #[test]
+    fn text_chunks_map_to_standard_tags() {
+        let cases: [([u8; 4], &[u8]); 4] = [
+            (*b"NAME", "T\u{e9}st".as_bytes()),
+            (*b"AUTH", b"An Artist"),
+            (*b"(c) ", b"(c) 2016"),
+            (*b"ANNO", b"A comment"),
+        ];
+
+        for (tag, text) in cases {
+            let mut reader = BufReader::new(text);
+            let chunk = TextChunk::parse(&mut reader, tag, text.len() as u32).unwrap();
+
+            let value = str::from_utf8(text).unwrap();
+
+            match (&tag, chunk.tag.std.as_ref().unwrap()) {
+                (b"NAME", StandardTag::TrackTitle(v))
+                | (b"AUTH", StandardTag::Artist(v))
+                | (b"(c) ", StandardTag::Copyright(v))
+                | (b"ANNO", StandardTag::Comment(v)) => assert_eq!(v.as_str(), value),
+                (tag, std) => panic!("unexpected standard tag for {tag:?}: {std:?}"),
+            }
+        }
+    }
 }

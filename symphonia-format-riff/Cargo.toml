@@ -15,18 +15,19 @@ version.workspace = true
 [features]
 default = ["aiff", "wav"]
 aiff = ["symphonia-metadata/riff-id3"]
-wav = ["symphonia-metadata/riff-info"]
+wav = ["symphonia-metadata/riff-info", "symphonia-metadata/riff-id3"]
 
 [dependencies]
 extended = "0.1.0"
 log = { workspace = true }
-symphonia-core = { version = "0.6.1", path = "../symphonia-core" }
+symphonia-common = { workspace = true }
+symphonia-core = { workspace = true }
 
 [dependencies.symphonia-metadata]
-version = "0.6.1"
-path = "../symphonia-metadata"
-default-features = false
-features = []
+workspace = true
+
+[dev-dependencies]
+symphonia-testutil = { workspace = true }
 
 [lints]
 workspace = true

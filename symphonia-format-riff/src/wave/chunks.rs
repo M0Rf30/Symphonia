@@ -6,31 +6,45 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use std::fmt;
+use std::io::{Seek, SeekFrom};
 
 use symphonia_core::audio::AmbisonicBFormat;
 use symphonia_core::audio::{ChannelLabel, Channels, Position};
 use symphonia_core::codecs::audio::AudioCodecId;
+use symphonia_core::codecs::audio::well_known::CODEC_ID_G729;
+use symphonia_core::codecs::audio::well_known::CODEC_ID_MSN_SIREN;
 use symphonia_core::codecs::audio::well_known::{
-    CODEC_ID_ADPCM_IMA_WAV, CODEC_ID_ADPCM_MS, CODEC_ID_MP3, CODEC_ID_PCM_ALAW, CODEC_ID_PCM_F32LE,
+    CODEC_ID_AC3, CODEC_ID_ADPCM_CT, CODEC_ID_ADPCM_G722, CODEC_ID_ADPCM_G726,
+    CODEC_ID_ADPCM_IMA_DK3, CODEC_ID_ADPCM_IMA_DK4, CODEC_ID_ADPCM_IMA_OKI, CODEC_ID_ADPCM_IMA_WAV,
+    CODEC_ID_ADPCM_IMA_XBOX, CODEC_ID_ADPCM_MS, CODEC_ID_ADPCM_YAMAHA, CODEC_ID_DCA, CODEC_ID_EAC3,
+    CODEC_ID_GSM_MS, CODEC_ID_MP2, CODEC_ID_MP3, CODEC_ID_PCM_ALAW, CODEC_ID_PCM_F32LE,
     CODEC_ID_PCM_F64LE, CODEC_ID_PCM_MULAW, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S24LE,
-    CODEC_ID_PCM_S32LE, CODEC_ID_PCM_U8,
+    CODEC_ID_PCM_S32LE, CODEC_ID_PCM_U8, CODEC_ID_TRUESPEECH,
+};
+use symphonia_core::codecs::audio::well_known::{
+    CODEC_ID_ATRAC3, CODEC_ID_ATRAC3PLUS, CODEC_ID_ATRAC9,
+};
+use symphonia_core::codecs::audio::well_known::{CODEC_ID_IAC, CODEC_ID_IMC};
+use symphonia_core::codecs::audio::well_known::{
+    CODEC_ID_WMALOSSLESS, CODEC_ID_WMAPRO, CODEC_ID_WMAV1, CODEC_ID_WMAV2,
 };
 use symphonia_core::errors::{Error, Result, decode_error, unsupported_error};
 use symphonia_core::formats::Track;
-use symphonia_core::io::{MediaSourceStream, ReadBytes};
-use symphonia_core::meta::{MetadataBuilder, MetadataRevision};
+use symphonia_core::io::{MediaSource, MediaSourceStream, ReadBytes};
+use symphonia_core::meta::{MetadataBuilder, MetadataLog, MetadataRevision};
 
 use symphonia_metadata::embedded::riff;
 
 use crate::common::{
-    ByteOrder, ChunkParser, ChunksReader, FormatALaw, FormatAdpcm, FormatData, FormatExtensible,
-    FormatIeeeFloat, FormatMpeg, FormatMuLaw, FormatPcm, NullChunks, PacketInfo, ParseChunk,
-    ParseChunkTag,
+    ByteOrder, ChunkParser, ChunksReader, FormatALaw, FormatAdpcm, FormatData, FormatEs,
+    FormatExtensible, FormatIeeeFloat, FormatMpeg, FormatMuLaw, FormatPcm, Id3Chunk, NullChunks,
+    PacketInfo, ParseChunk, ParseChunkTag,
 };
 
 use log::info;
 
 use super::WAVE_METADATA_INFO;
+use super::extras::{BufChunk, WaveExtras, is_extra_chunk};
 
 pub struct WaveFormatChunk {
     /// The number of channels.
@@ -98,9 +112,9 @@ impl WaveFormatChunk {
 
         // Block align is redundant for this format, but ideally it should be set correctly. Log if
         // it's incorrect.
-        let expected_block_align = num_channels * (bits_per_sample / 8);
+        let expected_block_align = u32::from(num_channels) * u32::from(bits_per_sample / 8);
 
-        if block_align != expected_block_align {
+        if u32::from(block_align) != expected_block_align {
             info!("fmt_pcm expected block align of {}, got {}", expected_block_align, block_align);
         }
 
@@ -114,6 +128,14 @@ impl WaveFormatChunk {
         }))
     }
 
+    /// Skips the bytes of the fmt chunk beyond the 16-byte base (the `WAVEFORMATEX` extension).
+    fn skip_fmt_extension<B: ReadBytes>(reader: &mut B, len: u32) -> Result<()> {
+        if len > 16 {
+            reader.ignore_bytes(u64::from(len - 16))?;
+        }
+        Ok(())
+    }
+
     fn read_adpcm_fmt<B: ReadBytes>(
         reader: &mut B,
         block_align: u16,
@@ -122,8 +144,14 @@ impl WaveFormatChunk {
         len: u32,
         codec: AudioCodecId,
     ) -> Result<FormatData> {
-        if bits_per_sample != 4 {
-            return decode_error("wav: bits per sample for fmt_adpcm must be 4 bits");
+        let valid_bits = match codec {
+            // IMA ADPCM may use 2 to 5 bits per sample.
+            CODEC_ID_ADPCM_IMA_WAV => (2..=5).contains(&bits_per_sample),
+            _ => bits_per_sample == 4,
+        };
+
+        if !valid_bits {
+            return decode_error("wav: unsupported bits per sample for fmt_adpcm");
         }
 
         // WaveFormatEx with extension data length field present and with atleast frames per block data.
@@ -142,10 +170,70 @@ impl WaveFormatChunk {
             }
             _ => (),
         }
-        reader.ignore_bytes(extra_size)?;
+
+        // The extension data must be within the chunk.
+        if extra_size > u64::from(len - 18) {
+            return decode_error("wav: malformed fmt_adpcm chunk");
+        }
+
+        // The extension data holds the samples per block (IMA and MS ADPCM), and for MS ADPCM,
+        // the coefficient table. Pass it on to the decoder verbatim.
+        let extra_data = reader.read_boxed_slice_exact(extra_size as usize)?;
 
         let channels = map_wave_channel_count(num_channels)?;
-        Ok(FormatData::Adpcm(FormatAdpcm { block_align, bits_per_sample, channels, codec }))
+
+        // Multichannel Microsoft ADPCM stores every channel as an independent mono block, and
+        // `nBlockAlign` is the size of one of them. This follows FFmpeg's `wav_read_header`, which
+        // multiplies the block align by the channel count for more than 2 channels. Mono and
+        // stereo blocks are interleaved and `nBlockAlign` is the whole block.
+        let block_align = if codec == CODEC_ID_ADPCM_MS && num_channels > 2 {
+            let Some(block_align) = block_align.checked_mul(num_channels)
+            else {
+                return decode_error("wav: block align too large for fmt_adpcm");
+            };
+            block_align
+        }
+        else {
+            block_align
+        };
+
+        Ok(FormatData::Adpcm(FormatAdpcm {
+            block_align,
+            bits_per_sample,
+            channels,
+            codec,
+            extra_data: Some(extra_data),
+        }))
+    }
+
+    /// Sony ATRAC3 (`WAVE_FORMAT_SONY_ATRAC3`). The extension must be present as the decoder
+    /// depends on the coding mode in it.
+    fn read_atrac3_fmt<B: ReadBytes>(
+        reader: &mut B,
+        block_align: u16,
+        num_channels: u16,
+        len: u32,
+    ) -> Result<FormatData> {
+        if len < 18 {
+            return decode_error("wav: malformed fmt_atrac3 chunk");
+        }
+
+        let extra_size = u64::from(reader.read_u16()?);
+
+        if extra_size == 0 || extra_size > u64::from(len - 18) {
+            return decode_error("wav: malformed fmt_atrac3 chunk");
+        }
+
+        let extra_data = reader.read_boxed_slice_exact(extra_size as usize)?;
+        let channels = map_wave_channel_count(num_channels)?;
+
+        Ok(FormatData::Adpcm(FormatAdpcm {
+            block_align,
+            bits_per_sample: 0,
+            channels,
+            codec: CODEC_ID_ATRAC3,
+            extra_data: Some(extra_data),
+        }))
     }
 
     fn read_ieee_fmt<B: ReadBytes>(
@@ -190,6 +278,7 @@ impl WaveFormatChunk {
 
     fn read_ext_fmt<B: ReadBytes>(
         reader: &mut B,
+        block_align: u16,
         bits_per_sample: u16,
         num_channels: u16,
         len: u32,
@@ -201,8 +290,9 @@ impl WaveFormatChunk {
 
         let extra_size = reader.read_u16()?;
 
-        // The size of the extra data for the Extensible format is exactly 22 bytes.
-        if extra_size != 22 {
+        // The size of the extra data for the Extensible format is exactly 22 bytes, except for
+        // ATRAC3 which appends its own extension (checked below).
+        if extra_size < 22 || u32::from(extra_size) > len - 18 {
             return decode_error("wav: extra data size not 22 bytes for fmt_ext chunk");
         }
 
@@ -223,7 +313,7 @@ impl WaveFormatChunk {
         let mut sub_format_guid = [0u8; 16];
         reader.read_buf_exact(&mut sub_format_guid)?;
 
-        // These GUIDs identifiy the format of the data chunks. These definitions can be found in
+        // These GUIDs identify the format of the data chunks. These definitions can be found in
         // ksmedia.h of the Microsoft Windows Platform SDK.
         #[rustfmt::skip]
         const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [
@@ -235,6 +325,11 @@ impl WaveFormatChunk {
         //     0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
         //     0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
         // ];
+        // The last 12 bytes of the base GUID that embeds a format tag in its first 4 bytes.
+        #[rustfmt::skip]
+        const ATRAC3_GUID_SUFFIX: [u8; 12] = [
+            0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+        ];
         #[rustfmt::skip]
         const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: [u8; 16] = [
             0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
@@ -260,6 +355,87 @@ impl WaveFormatChunk {
             0x03, 0x00, 0x00, 0x00, 0x21, 0x07, 0xd3, 0x11,
             0x86, 0x44, 0xc8, 0xc1, 0xca, 0x00, 0x00, 0x00,
         ];
+
+        // ATRAC3 is the base GUID with format tag 0x0270, followed by the same 14-byte extension
+        // as in the plain format (FFmpeg `ff_get_wav_header`).
+        if sub_format_guid[..4] == [0x70, 0x02, 0x00, 0x00]
+            && sub_format_guid[4..] == ATRAC3_GUID_SUFFIX
+        {
+            let extra_data = reader.read_boxed_slice_exact(usize::from(extra_size) - 22)?;
+            if extra_data.is_empty() {
+                return decode_error("wav: malformed fmt_ext atrac3 chunk");
+            }
+            let channels = match fix_wave_channel_mask(channel_mask, num_channels)
+                .ok()
+                .and_then(Position::from_wave_channel_mask)
+            {
+                Some(positions) => Channels::Positioned(positions),
+                None => map_wave_channel_count(num_channels)?,
+            };
+            return Ok(FormatData::Adpcm(FormatAdpcm {
+                block_align,
+                bits_per_sample: 0,
+                channels,
+                codec: CODEC_ID_ATRAC3,
+                extra_data: Some(extra_data),
+            }));
+        }
+
+        // ATRAC3+ and ATRAC9 have their own GUIDs. The 22 bytes are followed by codec data: nothing
+        // that the ATRAC3+ decoder needs, and the 12 byte configuration of ATRAC9 (FFmpeg
+        // `ff_codec_wav_guids`, `ff_get_wav_header`).
+        #[rustfmt::skip]
+        const ATRAC3PLUS_GUID: [u8; 16] = [
+            0xbf, 0xaa, 0x23, 0xe9, 0x58, 0xcb, 0x71, 0x44,
+            0xa1, 0x19, 0xff, 0xfa, 0x01, 0xe4, 0xce, 0x62,
+        ];
+        #[rustfmt::skip]
+        const ATRAC9_GUID: [u8; 16] = [
+            0xd2, 0x42, 0xe1, 0x47, 0xba, 0x36, 0x8d, 0x4d,
+            0x88, 0xfc, 0x61, 0x65, 0x4f, 0x8c, 0x83, 0x6c,
+        ];
+
+        if sub_format_guid == ATRAC3PLUS_GUID || sub_format_guid == ATRAC9_GUID {
+            let extra_data = reader.read_boxed_slice_exact(usize::from(extra_size) - 22)?;
+            let channels = match fix_wave_channel_mask(channel_mask, num_channels)
+                .ok()
+                .and_then(Position::from_wave_channel_mask)
+            {
+                Some(positions) => Channels::Positioned(positions),
+                None => map_wave_channel_count(num_channels)?,
+            };
+            let (codec, extra_data) = if sub_format_guid == ATRAC9_GUID {
+                (CODEC_ID_ATRAC9, Some(extra_data))
+            }
+            else {
+                (CODEC_ID_ATRAC3PLUS, None)
+            };
+            return Ok(FormatData::Adpcm(FormatAdpcm {
+                block_align,
+                bits_per_sample: 0,
+                channels,
+                codec,
+                extra_data,
+            }));
+        }
+
+        if extra_size != 22 {
+            return decode_error("wav: extra data size not 22 bytes for fmt_ext chunk");
+        }
+
+        // The compressed surround formats are stored as elementary streams that are framed from
+        // the data chunk. They are identified by either their own GUID, or a format tag embedded
+        // in the first four bytes of the standard base GUID.
+        if let Some((codec, spdif)) = es_codec_for_guid(&sub_format_guid) {
+            let channels = match fix_wave_channel_mask(channel_mask, num_channels)
+                .ok()
+                .and_then(Position::from_wave_channel_mask)
+            {
+                Some(positions) => Channels::Positioned(positions),
+                None => map_wave_channel_count(num_channels)?,
+            };
+            return Ok(FormatData::Es(FormatEs { channels, codec, spdif }));
+        }
 
         // Verify support based on the format GUID.
         let codec = match sub_format_guid {
@@ -340,7 +516,7 @@ impl WaveFormatChunk {
                 // channels.
 
                 // Fix the channel mask if it is invalid for the stated number of channels.
-                let channel_mask = fix_wave_channel_mask(channel_mask, num_channels);
+                let channel_mask = fix_wave_channel_mask(channel_mask, num_channels)?;
 
                 // Try to map the channel mask to positioned channels.
                 match Position::from_wave_channel_mask(channel_mask) {
@@ -401,6 +577,7 @@ impl WaveFormatChunk {
         reader: &mut B,
         num_channels: u16,
         len: u32,
+        codec: AudioCodecId,
     ) -> Result<FormatData> {
         // The fmt chunk carries a WAVEFORMATEX header followed by an MPEGLAYER3WAVEFORMAT
         // extension (cbSize, then wID/fdwFlags/nBlockSize/nFramesPerBlock/nCodecDelay). None of the
@@ -412,7 +589,21 @@ impl WaveFormatChunk {
         }
 
         let channels = map_wave_channel_count(num_channels)?;
-        Ok(FormatData::Mpeg(FormatMpeg { codec: CODEC_ID_MP3, channels }))
+        Ok(FormatData::Mpeg(FormatMpeg { codec, channels }))
+    }
+
+    fn read_es_fmt<B: ReadBytes>(
+        reader: &mut B,
+        num_channels: u16,
+        len: u32,
+        codec: AudioCodecId,
+        spdif: bool,
+    ) -> Result<FormatData> {
+        // Any extension is not needed: the stream is self-describing.
+        Self::skip_fmt_extension(reader, len)?;
+
+        let channels = map_wave_channel_count(num_channels)?;
+        Ok(FormatData::Es(FormatEs { channels, codec, spdif }))
     }
 
     pub(crate) fn packet_info(&self) -> Result<PacketInfo> {
@@ -424,6 +615,7 @@ impl WaveFormatChunk {
             FormatData::MuLaw(mulaw) => mulaw.make_packet_info(),
             FormatData::Extensible(ext) => ext.make_packet_info(),
             FormatData::Mpeg(mpeg) => mpeg.make_packet_info(),
+            FormatData::Es(es) => es.make_packet_info(),
         }
     }
 }
@@ -438,7 +630,7 @@ impl ParseChunk for WaveFormatChunk {
 
         let format = reader.read_u16()?;
         let num_channels = reader.read_u16()?;
-        let sample_rate = reader.read_u32()?;
+        let mut sample_rate = reader.read_u32()?;
         let avg_bytes_per_sec = reader.read_u32()?;
         let block_align = reader.read_u16()?;
         let bits_per_sample = reader.read_u16()?;
@@ -451,7 +643,38 @@ impl ParseChunk for WaveFormatChunk {
         const WAVE_FORMAT_ALAW: u16 = 0x0006;
         const WAVE_FORMAT_MULAW: u16 = 0x0007;
         const WAVE_FORMAT_ADPCM_IMA: u16 = 0x0011;
+        const WAVE_FORMAT_DSPGROUP_TRUESPEECH: u16 = 0x0022;
+        const WAVE_FORMAT_GSM610: u16 = 0x0031;
+        const WAVE_FORMAT_WMAV1: u16 = 0x0160;
+        const WAVE_FORMAT_WMAV2: u16 = 0x0161;
+        const WAVE_FORMAT_WMAPRO: u16 = 0x0162;
+        const WAVE_FORMAT_WMALOSSLESS: u16 = 0x0163;
+        const WAVE_FORMAT_MSNAUDIO: u16 = 0x0032;
+        const WAVE_FORMAT_GSM_MS_ALT: u16 = 0x1500;
+        const WAVE_FORMAT_G729A: u16 = 0x0083;
+        const WAVE_FORMAT_G729_ALT: u16 = 0x2222;
+        const WAVE_FORMAT_G729_ALT2: u16 = 0x729a;
+        const WAVE_FORMAT_G723_ADPCM: u16 = 0x0014;
+        const WAVE_FORMAT_ANTEX_G721: u16 = 0x0040;
+        const WAVE_FORMAT_OKI_ADPCM: u16 = 0x0010;
+        const WAVE_FORMAT_DIALOGIC_OKI_ADPCM: u16 = 0x0017;
+        const WAVE_FORMAT_DK4_ADPCM: u16 = 0x0061;
+        const WAVE_FORMAT_DK3_ADPCM: u16 = 0x0062;
+        const WAVE_FORMAT_XBOX_ADPCM: u16 = 0x0069;
+        const WAVE_FORMAT_CREATIVE_ADPCM: u16 = 0x0200;
+        const WAVE_FORMAT_G726: u16 = 0x0045;
+        const WAVE_FORMAT_G726_ADPCM: u16 = 0x0064;
+        const WAVE_FORMAT_G722: u16 = 0x028f;
+        const WAVE_FORMAT_MSN_SIREN: u16 = 0x028e;
+        const WAVE_FORMAT_YAMAHA_ADPCM: u16 = 0x0020;
+        const WAVE_FORMAT_SONY_ATRAC3: u16 = 0x0270;
+        const WAVE_FORMAT_IMC: u16 = 0x0401;
+        const WAVE_FORMAT_IAC: u16 = 0x0402;
+        const WAVE_FORMAT_MPEG: u16 = 0x0050;
         const WAVE_FORMAT_MPEGLAYER3: u16 = 0x0055;
+        const WAVE_FORMAT_DOLBY_AC3_SPDIF: u16 = 0x0092;
+        const WAVE_FORMAT_DVM: u16 = 0x2000;
+        const WAVE_FORMAT_DTS2: u16 = 0x2001;
         const WAVE_FORMAT_EXTENSIBLE: u16 = 0xfffe;
 
         let format_data = match format {
@@ -474,7 +697,7 @@ impl ParseChunk for WaveFormatChunk {
             }
             // The Extensible Wave Format
             WAVE_FORMAT_EXTENSIBLE => {
-                Self::read_ext_fmt(reader, bits_per_sample, num_channels, len)
+                Self::read_ext_fmt(reader, block_align, bits_per_sample, num_channels, len)
             }
             // The Alaw Wave Format.
             WAVE_FORMAT_ALAW => Self::read_alaw_pcm_fmt(reader, num_channels, len),
@@ -489,8 +712,216 @@ impl ParseChunk for WaveFormatChunk {
                 len,
                 CODEC_ID_ADPCM_IMA_WAV,
             ),
+            // Windows Media Audio 1, 2, Pro and Lossless. The decoders need the whole
+            // `WAVEFORMATEX`: the average byte rate and the encoder flags of the extension are not
+            // available elsewhere. FFmpeg: `wmav1`/`wmav2`/`wmapro`/`wmalossless`. Only v1 and v2
+            // have a decoder.
+            WAVE_FORMAT_WMAV1
+            | WAVE_FORMAT_WMAV2
+            | WAVE_FORMAT_WMAPRO
+            | WAVE_FORMAT_WMALOSSLESS => {
+                let extension = if len >= 18 {
+                    let extra_size = u64::from(reader.read_u16()?);
+                    if extra_size > u64::from(len - 18) {
+                        return decode_error("wav: malformed fmt_wma chunk");
+                    }
+                    reader.read_boxed_slice_exact(extra_size as usize)?
+                }
+                else {
+                    Box::default()
+                };
+                let mut extra_data = Vec::with_capacity(18 + extension.len());
+                extra_data.extend_from_slice(&format.to_le_bytes());
+                extra_data.extend_from_slice(&num_channels.to_le_bytes());
+                extra_data.extend_from_slice(&sample_rate.to_le_bytes());
+                extra_data.extend_from_slice(&avg_bytes_per_sec.to_le_bytes());
+                extra_data.extend_from_slice(&block_align.to_le_bytes());
+                extra_data.extend_from_slice(&bits_per_sample.to_le_bytes());
+                extra_data.extend_from_slice(&(extension.len() as u16).to_le_bytes());
+                extra_data.extend_from_slice(&extension);
+                let channels = map_wave_channel_count(num_channels)?;
+                Ok(FormatData::Adpcm(FormatAdpcm {
+                    block_align,
+                    bits_per_sample,
+                    channels,
+                    codec: match format {
+                        WAVE_FORMAT_WMAV1 => CODEC_ID_WMAV1,
+                        WAVE_FORMAT_WMAV2 => CODEC_ID_WMAV2,
+                        WAVE_FORMAT_WMAPRO => CODEC_ID_WMAPRO,
+                        _ => CODEC_ID_WMALOSSLESS,
+                    },
+                    extra_data: Some(extra_data.into_boxed_slice()),
+                }))
+            }
+            // DSP Group TrueSpeech: 8 kHz mono, 240 samples per 32-byte frame. `WAVEFORMATEX`
+            // extension (revision, samples per block, reserved) is passed on verbatim.
+            WAVE_FORMAT_DSPGROUP_TRUESPEECH => {
+                let extra_data = if len >= 18 {
+                    let extra_size = u64::from(reader.read_u16()?);
+                    if extra_size > u64::from(len - 18) {
+                        return decode_error("wav: malformed fmt_truespeech chunk");
+                    }
+                    Some(reader.read_boxed_slice_exact(extra_size as usize)?)
+                }
+                else {
+                    None
+                };
+                let channels = map_wave_channel_count(num_channels)?;
+                Ok(FormatData::Adpcm(FormatAdpcm {
+                    block_align,
+                    bits_per_sample,
+                    channels,
+                    codec: CODEC_ID_TRUESPEECH,
+                    extra_data,
+                }))
+            }
+            // MSN Siren (Windows Live Messenger): mono, 16 kHz, 320 samples per 40-byte frame. The
+            // `WAVEFORMATEX` extension only repeats the samples per frame. FFmpeg: `MSNSIREN`.
+            WAVE_FORMAT_MSN_SIREN => {
+                Self::skip_fmt_extension(reader, len)?;
+                let channels = map_wave_channel_count(num_channels)?;
+                Ok(FormatData::Adpcm(FormatAdpcm {
+                    block_align,
+                    bits_per_sample,
+                    channels,
+                    codec: CODEC_ID_MSN_SIREN,
+                    extra_data: None,
+                }))
+            }
+            // ITU-T G.729 / G.729A: 8 kHz mono, 80 samples per 10-byte frame (an 8-byte block is a
+            // G.729 Annex D frame). The `WAVEFORMATEX` extension, if any, is not needed. 0x2222
+            // and 0x729a are the other tags that FFmpeg (`ff_codec_wav_tags`) maps to it.
+            WAVE_FORMAT_G729A | WAVE_FORMAT_G729_ALT | WAVE_FORMAT_G729_ALT2 => {
+                Self::skip_fmt_extension(reader, len)?;
+                let channels = map_wave_channel_count(num_channels)?;
+                Ok(FormatData::Adpcm(FormatAdpcm {
+                    block_align,
+                    bits_per_sample,
+                    channels,
+                    codec: CODEC_ID_G729,
+                    extra_data: None,
+                }))
+            }
+            // Microsoft GSM 6.10 (WAV49): mono, 320 samples per 65-byte block. The `WAVEFORMATEX`
+            // extension only repeats the samples per block. 0x0032 (MSN Audio) and 0x1500 are
+            // the other tags that FFmpeg (`ff_codec_wav_tags`) maps to it.
+            WAVE_FORMAT_GSM610 | WAVE_FORMAT_MSNAUDIO | WAVE_FORMAT_GSM_MS_ALT => {
+                Self::skip_fmt_extension(reader, len)?;
+                let channels = map_wave_channel_count(num_channels)?;
+                Ok(FormatData::Adpcm(FormatAdpcm {
+                    block_align,
+                    bits_per_sample,
+                    channels,
+                    codec: CODEC_ID_GSM_MS,
+                    extra_data: None,
+                }))
+            }
+            // G.726 ADPCM (ITU-T), 2 to 5 bits per sample. 0x0014 and 0x0064 are the other tags
+            // that are used for it.
+            WAVE_FORMAT_G726
+            | WAVE_FORMAT_G723_ADPCM
+            | WAVE_FORMAT_G726_ADPCM
+            | WAVE_FORMAT_ANTEX_G721 => {
+                if !(2..=5).contains(&bits_per_sample) {
+                    return decode_error("wav: bits per sample for g726 must be 2 to 5 bits");
+                }
+                Self::skip_fmt_extension(reader, len)?;
+                let channels = map_wave_channel_count(num_channels)?;
+                Ok(FormatData::Adpcm(FormatAdpcm {
+                    block_align,
+                    bits_per_sample,
+                    channels,
+                    codec: CODEC_ID_ADPCM_G726,
+                    extra_data: None,
+                }))
+            }
+            // The 4-bit ADPCM codecs without a codec specific extension, as FFmpeg maps them
+            // (`ff_codec_wav_tags`): Creative, Dialogic OKI, Duck DK3 and DK4, and Xbox IMA. The
+            // block layout alone decides the samples per block. FFmpeg's decoders for these never
+            // look at the bits per sample field, so it isn't checked here either.
+            WAVE_FORMAT_CREATIVE_ADPCM
+            | WAVE_FORMAT_OKI_ADPCM
+            | WAVE_FORMAT_DIALOGIC_OKI_ADPCM
+            | WAVE_FORMAT_DK4_ADPCM
+            | WAVE_FORMAT_DK3_ADPCM
+            | WAVE_FORMAT_XBOX_ADPCM => {
+                Self::skip_fmt_extension(reader, len)?;
+                let codec = match format {
+                    WAVE_FORMAT_CREATIVE_ADPCM => CODEC_ID_ADPCM_CT,
+                    WAVE_FORMAT_DK4_ADPCM => CODEC_ID_ADPCM_IMA_DK4,
+                    WAVE_FORMAT_DK3_ADPCM => CODEC_ID_ADPCM_IMA_DK3,
+                    WAVE_FORMAT_XBOX_ADPCM => CODEC_ID_ADPCM_IMA_XBOX,
+                    _ => CODEC_ID_ADPCM_IMA_OKI,
+                };
+                let channels = map_wave_channel_count(num_channels)?;
+                Ok(FormatData::Adpcm(FormatAdpcm {
+                    block_align,
+                    bits_per_sample: 4,
+                    channels,
+                    codec,
+                    extra_data: None,
+                }))
+            }
+            // Intel Music Coder (0x0401, mono) and Indeo Audio Coder (0x0402, mono or stereo).
+            // Blocks of 64 bytes per channel hold 256 samples; the `WAVEFORMATEX` extension is
+            // not needed by the decoder.
+            WAVE_FORMAT_IMC | WAVE_FORMAT_IAC => {
+                Self::skip_fmt_extension(reader, len)?;
+                let channels = map_wave_channel_count(num_channels)?;
+                Ok(FormatData::Adpcm(FormatAdpcm {
+                    block_align,
+                    bits_per_sample,
+                    channels,
+                    codec: if format == WAVE_FORMAT_IMC { CODEC_ID_IMC } else { CODEC_ID_IAC },
+                    extra_data: None,
+                }))
+            }
+            // Sony ATRAC3. The 14-byte `WAVEFORMATEX` extension (version, samples per block,
+            // coding mode, ...) is passed on verbatim; the decoder validates the block align.
+            WAVE_FORMAT_SONY_ATRAC3 => {
+                Self::read_atrac3_fmt(reader, block_align, num_channels, len)
+            }
+            // Yamaha ADPCM, 4 bits per sample.
+            WAVE_FORMAT_YAMAHA_ADPCM => {
+                if bits_per_sample != 4 {
+                    return decode_error("wav: bits per sample for yamaha adpcm must be 4 bits");
+                }
+                Self::skip_fmt_extension(reader, len)?;
+                let channels = map_wave_channel_count(num_channels)?;
+                Ok(FormatData::Adpcm(FormatAdpcm {
+                    block_align,
+                    bits_per_sample,
+                    channels,
+                    codec: CODEC_ID_ADPCM_YAMAHA,
+                    extra_data: None,
+                }))
+            }
+            // G.722 (ITU-T) wideband ADPCM. The audio is always sampled at 16 kHz, regardless of
+            // the rate in the header.
+            WAVE_FORMAT_G722 => {
+                Self::skip_fmt_extension(reader, len)?;
+                sample_rate = 16000;
+                let channels = map_wave_channel_count(num_channels)?;
+                Ok(FormatData::Adpcm(FormatAdpcm {
+                    block_align,
+                    bits_per_sample: 8,
+                    channels,
+                    codec: CODEC_ID_ADPCM_G722,
+                    extra_data: None,
+                }))
+            }
             // The MPEG-1 Audio Layer III (MP3) Format.
-            WAVE_FORMAT_MPEGLAYER3 => Self::read_mpeg_fmt(reader, num_channels, len),
+            WAVE_FORMAT_MPEGLAYER3 => Self::read_mpeg_fmt(reader, num_channels, len, CODEC_ID_MP3),
+            // The MPEG-1 Audio Layer I/II Format.
+            WAVE_FORMAT_MPEG => Self::read_mpeg_fmt(reader, num_channels, len, CODEC_ID_MP2),
+            // Dolby AC-3 (`WAVE_FORMAT_DVM`) as raw frames.
+            WAVE_FORMAT_DVM => Self::read_es_fmt(reader, num_channels, len, CODEC_ID_AC3, false),
+            // Dolby AC-3 in IEC 61937 bursts.
+            WAVE_FORMAT_DOLBY_AC3_SPDIF => {
+                Self::read_es_fmt(reader, num_channels, len, CODEC_ID_AC3, true)
+            }
+            // DTS as raw frames.
+            WAVE_FORMAT_DTS2 => Self::read_es_fmt(reader, num_channels, len, CODEC_ID_DCA, false),
             // Unsupported format.
             _ => return unsupported_error("wav: unsupported wave format"),
         }?;
@@ -555,6 +986,12 @@ impl fmt::Display for WaveFormatChunk {
                 writeln!(f, "\tformat_data: Mpeg {{")?;
                 writeln!(f, "\t\tchannels: {},", mpeg.channels)?;
                 writeln!(f, "\t\tcodec: {},", mpeg.codec)?;
+            }
+            FormatData::Es(ref es) => {
+                writeln!(f, "\tformat_data: Es {{")?;
+                writeln!(f, "\t\tchannels: {},", es.channels)?;
+                writeln!(f, "\t\tcodec: {},", es.codec)?;
+                writeln!(f, "\t\tspdif: {},", es.spdif)?;
             }
         };
 
@@ -626,7 +1063,14 @@ pub struct InfoChunk {
 
 impl ParseChunk for InfoChunk {
     fn parse<B: ReadBytes>(reader: &mut B, tag: [u8; 4], len: u32) -> Result<InfoChunk> {
-        // TODO: Apply limit.
+        // INFO strings are short. Don't allocate for an excessively long one, skip it instead.
+        const MAX_INFO_LEN: u32 = 1024 * 1024;
+
+        if len > MAX_INFO_LEN {
+            reader.ignore_bytes(u64::from(len))?;
+            return Ok(InfoChunk { tag, buf: Box::new([]) });
+        }
+
         let buf = reader.read_boxed_slice_exact(len as usize)?;
         Ok(InfoChunk { tag, buf })
     }
@@ -705,6 +1149,8 @@ pub enum RiffWaveChunks {
     Fact(ChunkParser<FactChunk>),
     Data(ChunkParser<DataChunk>),
     Ds64(ChunkParser<Ds64Chunk>),
+    Id3(ChunkParser<Id3Chunk>),
+    Extra(ChunkParser<BufChunk>),
 }
 
 macro_rules! parser {
@@ -721,8 +1167,14 @@ impl ParseChunkTag for RiffWaveChunks {
             b"fact" => parser!(RiffWaveChunks::Fact, FactChunk, tag, len),
             b"data" => parser!(RiffWaveChunks::Data, DataChunk, tag, len),
             b"ds64" => parser!(RiffWaveChunks::Ds64, Ds64Chunk, tag, len),
+            b"id3 " | b"ID3 " => parser!(RiffWaveChunks::Id3, Id3Chunk, tag, len),
+            _ if is_extra_chunk(&tag, len) => parser!(RiffWaveChunks::Extra, BufChunk, tag, len),
             _ => None,
         }
+    }
+
+    fn overrides_parent_len(tag: [u8; 4]) -> bool {
+        &tag == b"data"
     }
 }
 
@@ -760,9 +1212,258 @@ pub fn read_info_chunk(source: &mut MediaSourceStream<'_>, len: u32) -> Result<M
     Ok(builder.build())
 }
 
+/// Chunks that may follow the data chunk and are of interest. All other chunks are skipped.
+pub enum RiffTrailingChunks {
+    List(ChunkParser<ListChunk>),
+    Id3(ChunkParser<Id3Chunk>),
+    Extra(ChunkParser<BufChunk>),
+}
+
+impl ParseChunkTag for RiffTrailingChunks {
+    fn parse_tag(tag: [u8; 4], len: u32) -> Option<Self> {
+        match &tag {
+            b"LIST" => parser!(RiffTrailingChunks::List, ListChunk, tag, len),
+            b"id3 " | b"ID3 " => parser!(RiffTrailingChunks::Id3, Id3Chunk, tag, len),
+            _ if is_extra_chunk(&tag, len) => {
+                parser!(RiffTrailingChunks::Extra, BufChunk, tag, len)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Reads the metadata chunks that follow the data chunk, which many taggers write there, and
+/// appends them to `metadata`. The data chunk is at `[data_start_pos, data_end_pos)`.
+///
+/// This requires seeking. If the source is not seekable, nothing is read. Any malformed chunk
+/// following the data chunk ends the search without an error since the audio is still playable.
+/// The position of the stream is restored to `data_start_pos` before returning.
+pub fn read_trailing_metadata(
+    source: &mut MediaSourceStream<'_>,
+    data_start_pos: u64,
+    data_end_pos: u64,
+    metadata: &mut MetadataLog,
+    extras: &mut WaveExtras,
+) -> Result<()> {
+    /// The maximum number of chunks that will be inspected.
+    const MAX_CHUNKS: usize = 32;
+    /// The maximum length of an INFO list that will be read.
+    const MAX_INFO_LIST_LEN: u32 = 1024 * 1024;
+
+    if !source.is_seekable() {
+        return Ok(());
+    }
+
+    // The data chunk is padded to an even length.
+    let next_chunk_pos = data_end_pos.saturating_add((data_end_pos - data_start_pos) & 0x1);
+
+    // Nothing follows the data chunk.
+    if source.byte_len().is_some_and(|byte_len| next_chunk_pos.saturating_add(8) > byte_len) {
+        return Ok(());
+    }
+
+    if source.seek(SeekFrom::Start(next_chunk_pos)).is_ok() {
+        // The RIFF chunk length is not used to bound the search since it is frequently not
+        // updated when a tagger appends a chunk.
+        let mut chunks = ChunksReader::<RiffTrailingChunks>::new(None, ByteOrder::LittleEndian);
+
+        for _ in 0..MAX_CHUNKS {
+            let chunk = match chunks.next(source) {
+                Ok(Some(chunk)) => chunk,
+                _ => break,
+            };
+
+            let revision = match chunk {
+                RiffTrailingChunks::List(list) => {
+                    let Ok(list) = list.parse(source)
+                    else {
+                        break;
+                    };
+
+                    // Only INFO and adtl lists are supported.
+                    if &list.form == b"adtl" && list.len <= MAX_INFO_LIST_LEN {
+                        if extras.read_adtl_list(source, list.len).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if &list.form != b"INFO" {
+                        if list.skip(source).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if list.len > MAX_INFO_LIST_LEN {
+                        break;
+                    }
+
+                    read_info_chunk(source, list.len).ok()
+                }
+                RiffTrailingChunks::Extra(chunk) => {
+                    let Ok(chunk) = chunk.parse(source)
+                    else {
+                        break;
+                    };
+                    extras.add_chunk(chunk, metadata);
+                    continue;
+                }
+                RiffTrailingChunks::Id3(id3) => id3.parse(source).ok().map(|id3| id3.metadata),
+            };
+
+            match revision {
+                Some(revision) => metadata.push(revision),
+                None => break,
+            }
+        }
+    }
+
+    // Return to the start of the audio data.
+    source.seek(SeekFrom::Start(data_start_pos))?;
+
+    Ok(())
+}
+
+/// The last 12 bytes of the GUID of the Wave64 "riff" chunk.
+pub const W64_RIFF_GUID_TAIL: [u8; 12] =
+    [0x2e, 0x91, 0xcf, 0x11, 0xa5, 0xd6, 0x28, 0xdb, 0x04, 0xc1, 0x00, 0x00];
+
+/// The last 12 bytes of the GUIDs of the Wave64 "wave", "fmt ", "data", etc. chunks.
+const W64_CHUNK_GUID_TAIL: [u8; 12] =
+    [0xf3, 0xac, 0xd3, 0x11, 0x8c, 0xd1, 0x00, 0xc0, 0x4f, 0x8e, 0xdb, 0x8a];
+
+/// The size, in bytes, of a Wave64 chunk header (a 16-byte GUID and a 64-bit size).
+const W64_CHUNK_HEADER_LEN: u64 = 24;
+
+/// Reads the remainder of the Wave64 file header, after the first four bytes of the "riff" GUID
+/// that identify the file.
+pub fn read_w64_header<B: ReadBytes>(reader: &mut B) -> Result<()> {
+    let mut guid_tail = [0u8; 12];
+    reader.read_buf_exact(&mut guid_tail)?;
+
+    if guid_tail != W64_RIFF_GUID_TAIL {
+        return unsupported_error("wav: invalid w64 riff guid");
+    }
+
+    // The size of the file, including this header.
+    let _file_len = reader.read_u64()?;
+
+    // The form is identified by the GUID of the "wave" chunk.
+    let mut form = [0u8; 16];
+    reader.read_buf_exact(&mut form)?;
+
+    if form[..4] != *b"wave" || form[4..] != W64_CHUNK_GUID_TAIL {
+        return unsupported_error("wav: w64 form is not wave");
+    }
+
+    Ok(())
+}
+
+/// `W64ChunksReader` reads the chunks of a Sony Wave64 file, and maps them to the same chunk
+/// parsers as those of a RIFF/WAVE file.
+///
+/// Wave64 is structured like RIFF, but chunks are identified by 16-byte GUIDs, chunk sizes are
+/// 64-bit and include the chunk header, and chunks are padded to a multiple of 8 bytes. Only the
+/// `fmt ` and `data` chunks are used.
+pub struct W64ChunksReader {
+    /// The number of padding bytes after the previous chunk.
+    pad: u64,
+}
+
+impl W64ChunksReader {
+    pub fn new() -> Self {
+        W64ChunksReader { pad: 0 }
+    }
+
+    /// Reads chunk headers until a chunk of interest is found. Returns the chunk parser and the
+    /// length of the chunk's payload. The length of the payload of a `data` chunk may exceed the
+    /// maximum 32-bit length, in which case the length given to the chunk parser is `u32::MAX`.
+    pub fn next<B: ReadBytes>(&mut self, reader: &mut B) -> Result<Option<(RiffWaveChunks, u64)>> {
+        loop {
+            if self.pad > 0 {
+                reader.ignore_bytes(self.pad)?;
+                self.pad = 0;
+            }
+
+            let mut guid = [0u8; 16];
+            reader.read_buf_exact(&mut guid)?;
+
+            let chunk_len = reader.read_u64()?;
+
+            // The chunk length includes the chunk header.
+            let Some(payload_len) = chunk_len.checked_sub(W64_CHUNK_HEADER_LEN)
+            else {
+                return decode_error("wav: invalid w64 chunk length");
+            };
+
+            self.pad = payload_len.wrapping_neg() & 0x7;
+
+            let tag = [guid[0], guid[1], guid[2], guid[3]];
+
+            let chunk = if guid[4..] == W64_CHUNK_GUID_TAIL {
+                match &tag {
+                    b"data" => {
+                        let len = u32::try_from(payload_len).unwrap_or(u32::MAX);
+                        RiffWaveChunks::parse_tag(tag, len)
+                    }
+                    b"fmt " => u32::try_from(payload_len)
+                        .ok()
+                        .and_then(|len| RiffWaveChunks::parse_tag(tag, len)),
+                    _ => None,
+                }
+            }
+            else {
+                None
+            };
+
+            match chunk {
+                Some(chunk) => return Ok(Some((chunk, payload_len))),
+                None => reader.ignore_bytes(payload_len)?,
+            }
+        }
+    }
+}
+
 /// Corrects a WAVE channel mask that doesn't is not valid for the stated number of channels.
-fn fix_wave_channel_mask(mut channel_mask: u32, num_channels: u16) -> u32 {
-    let channel_diff = num_channels as i32 - channel_mask.count_ones() as i32;
+/// Maps the sub-format GUID of a `WAVE_FORMAT_EXTENSIBLE` fmt chunk to a compressed surround
+/// codec and whether the payload is IEC 61937 wrapped.
+pub(super) fn es_codec_for_guid(guid: &[u8; 16]) -> Option<(AudioCodecId, bool)> {
+    // MEDIASUBTYPE_DOLBY_AC3 and KSDATAFORMAT_SUBTYPE_DOLBY_DIGITAL_PLUS, as listed by ffmpeg.
+    #[rustfmt::skip]
+    const GUID_AC3: [u8; 16] = [
+        0x2c, 0x80, 0x6d, 0xe0, 0x46, 0xdb, 0xcf, 0x11,
+        0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea,
+    ];
+    #[rustfmt::skip]
+    const GUID_EAC3: [u8; 16] = [
+        0xaf, 0x87, 0xfb, 0xa7, 0x02, 0x2d, 0xfb, 0x42,
+        0xa4, 0xd4, 0x05, 0xcd, 0x93, 0x84, 0x3b, 0xdd,
+    ];
+
+    if *guid == GUID_AC3 {
+        return Some((CODEC_ID_AC3, false));
+    }
+    if *guid == GUID_EAC3 {
+        return Some((CODEC_ID_EAC3, false));
+    }
+
+    // Base GUID: {tag-0000-0010-8000-00aa00389b71}.
+    let base = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71];
+    if guid[4..] != base {
+        return None;
+    }
+
+    match u32::from_le_bytes([guid[0], guid[1], guid[2], guid[3]]) {
+        0x2000 => Some((CODEC_ID_AC3, false)),
+        0x2001 => Some((CODEC_ID_DCA, false)),
+        0x0092 => Some((CODEC_ID_AC3, true)),
+        _ => None,
+    }
+}
+
+fn fix_wave_channel_mask(mut channel_mask: u32, num_channels: u16) -> Result<u32> {
+    let channel_diff = i32::from(num_channels) - channel_mask.count_ones() as i32;
 
     if channel_diff != 0 {
         info!("channel mask not set correctly, channel positions may be incorrect!");
@@ -771,30 +1472,52 @@ fn fix_wave_channel_mask(mut channel_mask: u32, num_channels: u16) -> u32 {
     // Check that the number of ones in the channel mask match the number of channels.
     if channel_diff > 0 {
         // Too few ones in mask so add extra ones above the most significant one
-        let shift = 32 - (!channel_mask).leading_ones();
-        channel_mask |= ((1 << channel_diff) - 1) << shift;
+        let shift = 32 - channel_mask.leading_zeros();
+
+        // There must be enough room above the most significant one for the missing channels.
+        if shift as i32 + channel_diff > 32 {
+            return unsupported_error("wav: too many channels in mask for fmt_ext");
+        }
+
+        channel_mask |= (((1u64 << channel_diff) - 1) << shift) as u32;
     }
     else {
         // Too many ones in mask so remove the most significant extra ones
-        while channel_mask.count_ones() != num_channels as u32 {
+        while channel_mask.count_ones() != u32::from(num_channels) {
             let highest_one = 31 - (!channel_mask).leading_ones();
             channel_mask &= !(1 << highest_one);
         }
     }
 
-    channel_mask
+    Ok(channel_mask)
 }
 
 #[test]
 fn test_fix_channel_mask() {
     // Too few
-    assert_eq!(fix_wave_channel_mask(0, 9), 0b111111111);
-    assert_eq!(fix_wave_channel_mask(0b101000, 5), 0b111101000);
+    assert_eq!(fix_wave_channel_mask(0, 9).unwrap(), 0b111111111);
+    assert_eq!(fix_wave_channel_mask(0b101000, 5).unwrap(), 0b111101000);
 
     // Too many
-    assert_eq!(fix_wave_channel_mask(0b1111111, 0), 0);
-    assert_eq!(fix_wave_channel_mask(0b101110111010, 5), 0b10111010);
-    assert_eq!(fix_wave_channel_mask(0xFFFFFFFF, 8), 0b11111111);
+    assert_eq!(fix_wave_channel_mask(0b1111111, 0).unwrap(), 0);
+    assert_eq!(fix_wave_channel_mask(0b101110111010, 5).unwrap(), 0b10111010);
+    assert_eq!(fix_wave_channel_mask(0xFFFFFFFF, 8).unwrap(), 0b11111111);
+
+    // Not enough free bits above the mask to add the missing channels.
+    assert!(fix_wave_channel_mask(0, 40).is_err());
+    assert!(fix_wave_channel_mask(0x8000_0000, 2).is_err());
+    assert!(fix_wave_channel_mask(0x4000_0000, 3).is_err());
+    assert_eq!(fix_wave_channel_mask(0x4000_0000, 2).unwrap(), 0xC000_0000);
+}
+
+#[test]
+fn test_fmt_pcm_block_align_does_not_overflow() {
+    use symphonia_core::io::BufReader;
+
+    // 32-bit samples with a channel count whose block align exceeds u16::MAX must yield an
+    // error (too many channels), not an arithmetic overflow.
+    let mut reader = BufReader::new(&[]);
+    assert!(WaveFormatChunk::read_pcm_fmt(&mut reader, 0, 32, 20000, 16).is_err());
 }
 
 /// Map a WAVE channel count to a set of channels.
@@ -812,11 +1535,11 @@ fn map_wave_channel_count(count: u16) -> Result<Channels> {
 fn test_map_wave_channel_count() {
     assert!(map_wave_channel_count(0).is_err());
 
-    for i in 1..27 {
+    for i in 1..29 {
         assert!(map_wave_channel_count(i).is_ok());
     }
 
-    for i in 27..u16::MAX {
+    for i in 29..u16::MAX {
         assert!(map_wave_channel_count(i).is_err());
     }
 }
@@ -982,7 +1705,7 @@ mod ds64_tests {
             0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, // dataSize64
             0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, // sampleCount64
             0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // tableLength = 1
-            0x01, 0x00, 0x00, 0x00, // table entry: "levl" + size
+            0x01, 0x00, 0x00, 0x00, // table entry: "level" + size
             b'l', b'e', b'v', b'l', 0x00, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
         ];
 
