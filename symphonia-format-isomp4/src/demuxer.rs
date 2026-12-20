@@ -130,8 +130,8 @@ impl TrackState {
         let frames_per_tick = match &track.codec_params {
             Some(CodecParameters::Audio(audio)) => match audio.sample_rate {
                 Some(rate) if rate == timescale.get() => Some(1),
-                Some(rate) if audio.codec == CODEC_ID_AAC && rate % timescale.get() == 0 => {
-                    Some(u64::from(rate / timescale.get()))
+                Some(rate) if audio.codec == CODEC_ID_AAC && rate % timescale == 0 => {
+                    Some(u64::from(rate / timescale))
                 }
                 _ => None,
             },

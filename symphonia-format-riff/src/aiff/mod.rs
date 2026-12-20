@@ -266,9 +266,8 @@ impl<'s> AiffReader<'s> {
         let declared_frames = match u64::from(comm.num_sample_frames) {
             0 => None,
             frames if frames_per_block > 1 => {
-                let is_block_count = ssnd
-                    .len
-                    .is_some_and(|len| u64::from(len) / packet_info.block_size.get() == frames);
+                let is_block_count =
+                    ssnd.len.is_some_and(|len| u64::from(len) / packet_info.block_size == frames);
                 (!is_block_count).then_some(frames)
             }
             frames => Some(frames),

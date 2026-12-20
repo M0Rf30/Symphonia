@@ -78,9 +78,9 @@ pub(crate) fn silk_cng(
         // Find the subframe with the highest gain.
         let mut max_gain_q16: i32 = 0;
         let mut subfr = 0usize;
-        for i in 0..dec.nb_subfr as usize {
-            if ctrl.gains_q16[i] > max_gain_q16 {
-                max_gain_q16 = ctrl.gains_q16[i];
+        for (i, &gain) in ctrl.gains_q16[..dec.nb_subfr as usize].iter().enumerate() {
+            if gain > max_gain_q16 {
+                max_gain_q16 = gain;
                 subfr = i;
             }
         }
@@ -97,18 +97,16 @@ pub(crate) fn silk_cng(
         dec.s_cng.cng_exc_buf_q14[..subfr_length].copy_from_slice(&src[..subfr_length]);
 
         // Smooth gains.
-        for i in 0..nb_subfr {
+        for &gain in &ctrl.gains_q16[..nb_subfr] {
             dec.s_cng.cng_smth_gain_q16 = silk_smlawb(
                 dec.s_cng.cng_smth_gain_q16,
-                ctrl.gains_q16[i] - dec.s_cng.cng_smth_gain_q16,
+                gain - dec.s_cng.cng_smth_gain_q16,
                 CNG_GAIN_SMTH_Q16,
             );
             // If the smoothed gain is 3 dB greater than this subframe's gain, use this
             // subframe's gain to adapt faster.
-            if silk_smulww(dec.s_cng.cng_smth_gain_q16, CNG_GAIN_SMTH_THRESHOLD_Q16)
-                > ctrl.gains_q16[i]
-            {
-                dec.s_cng.cng_smth_gain_q16 = ctrl.gains_q16[i];
+            if silk_smulww(dec.s_cng.cng_smth_gain_q16, CNG_GAIN_SMTH_THRESHOLD_Q16) > gain {
+                dec.s_cng.cng_smth_gain_q16 = gain;
             }
         }
     }

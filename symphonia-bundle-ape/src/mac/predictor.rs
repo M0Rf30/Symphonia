@@ -566,12 +566,12 @@ mod tests {
             }
             else {
                 let mut pred_a: i32 = 0;
-                for k in 0..4 {
-                    pred_a = pred_a.wrapping_add(a(k).wrapping_mul(self.ma[k]));
+                for (k, &m) in self.ma[..4].iter().enumerate() {
+                    pred_a = pred_a.wrapping_add(a(k).wrapping_mul(m));
                 }
                 let mut pred_b: i32 = 0;
-                for k in 0..5 {
-                    pred_b = pred_b.wrapping_add(b(k).wrapping_mul(self.mb[k]));
+                for (k, &m) in self.mb[..5].iter().enumerate() {
+                    pred_b = pred_b.wrapping_add(b(k).wrapping_mul(m));
                 }
                 n_a.wrapping_add(pred_a.wrapping_add(pred_b >> 1) >> 10)
             };

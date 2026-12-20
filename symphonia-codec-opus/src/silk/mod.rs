@@ -144,8 +144,8 @@ impl SilkDecoder {
 
         // Test if first frame in payload.
         if new_packet {
-            for n in 0..n_channels_internal {
-                self.channel_state[n].n_frames_decoded = 0;
+            for state in &mut self.channel_state[..n_channels_internal] {
+                state.n_frames_decoded = 0;
             }
         }
 
@@ -159,7 +159,7 @@ impl SilkDecoder {
             && (ctl.internal_sample_rate == 1000 * self.channel_state[0].fs_khz);
 
         if self.channel_state[0].n_frames_decoded == 0 {
-            for n in 0..n_channels_internal {
+            for state in &mut self.channel_state[..n_channels_internal] {
                 let (n_frames_per_packet, nb_subfr) = match ctl.payload_size_ms {
                     0 | 10 => (1, 4i32 / 2),
                     20 => (1, 4),
@@ -167,14 +167,14 @@ impl SilkDecoder {
                     60 => (3, 4),
                     _ => return Err(SilkError::Internal),
                 };
-                self.channel_state[n].n_frames_per_packet = n_frames_per_packet;
-                self.channel_state[n].nb_subfr = nb_subfr;
+                state.n_frames_per_packet = n_frames_per_packet;
+                state.nb_subfr = nb_subfr;
 
                 let fs_khz_dec = (ctl.internal_sample_rate >> 10) + 1;
                 if fs_khz_dec != 8 && fs_khz_dec != 12 && fs_khz_dec != 16 {
                     return Err(SilkError::Internal);
                 }
-                self.channel_state[n].decoder_set_fs(fs_khz_dec, ctl.api_sample_rate);
+                state.decoder_set_fs(fs_khz_dec, ctl.api_sample_rate);
             }
         }
 
@@ -198,11 +198,12 @@ impl SilkDecoder {
 
         if lost_flag != DecodeFlag::PacketLost && self.channel_state[0].n_frames_decoded == 0 {
             // First decoder call for this payload: decode VAD flags and LBRR flag.
-            for n in 0..n_channels_internal {
-                for i in 0..self.channel_state[n].n_frames_per_packet as usize {
-                    self.channel_state[n].vad_flags[i] = rd.dec_bit_logp(1);
+            for state in &mut self.channel_state[..n_channels_internal] {
+                let n_frames = state.n_frames_per_packet as usize;
+                for flag in &mut state.vad_flags[..n_frames] {
+                    *flag = rd.dec_bit_logp(1);
                 }
-                self.channel_state[n].lbrr_flag = rd.dec_bit_logp(1);
+                state.lbrr_flag = rd.dec_bit_logp(1);
             }
             // Decode LBRR flags.
             for n in 0..n_channels_internal {

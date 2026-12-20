@@ -772,8 +772,8 @@ impl MlpDecoder {
                 return decode_error("truehd: sum of coeff_bits and coeff_shift exceeds 16");
             }
 
-            for i in 0..order {
-                cp.coeff[filter][i] = br.read_signed(coeff_bits)?.wrapping_shl(coeff_shift);
+            for coeff in &mut cp.coeff[filter][..order] {
+                *coeff = br.read_signed(coeff_bits)?.wrapping_shl(coeff_shift);
             }
 
             if br.read_bit()? != 0 {
@@ -784,8 +784,8 @@ impl MlpDecoder {
                 let state_bits = br.read(4)?;
                 let state_shift = br.read(4)?;
 
-                for i in 0..order {
-                    cp.filter_params[filter].state[i] = if state_bits != 0 {
+                for state in &mut cp.filter_params[filter].state[..order] {
+                    *state = if state_bits != 0 {
                         br.read_signed(state_bits)?.wrapping_shl(state_shift)
                     }
                     else {
@@ -833,13 +833,13 @@ impl MlpDecoder {
 
                 let max_chan = s.max_matrix_channel + if s.noise_type { 0 } else { 2 };
 
-                for ch in 0..=max_chan {
+                for coeff in &mut s.matrix_coeff[mat][..=max_chan] {
                     let mut coeff_val = 0;
                     if br.read_bit()? != 0 {
                         coeff_val = br.read_signed(frac_bits + 2)?;
                     }
 
-                    s.matrix_coeff[mat][ch] = coeff_val.wrapping_shl(14 - frac_bits);
+                    *coeff = coeff_val.wrapping_shl(14 - frac_bits);
                 }
 
                 s.matrix_noise_shift[mat] = if s.noise_type { br.read(4)? as u8 } else { 0 };

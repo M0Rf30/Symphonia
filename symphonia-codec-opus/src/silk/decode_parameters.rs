@@ -109,9 +109,7 @@ pub(crate) fn silk_decode_parameters(
         ctrl.ltp_scale_q14 = LTPSCALES_TABLE_Q14[ix] as i32;
     }
     else {
-        for k in 0..nb_subfr {
-            ctrl.pitch_l[k] = 0;
-        }
+        ctrl.pitch_l[..nb_subfr].fill(0);
         for c in ctrl.ltp_coef_q14[..LTP_ORDER * nb_subfr].iter_mut() {
             *c = 0;
         }

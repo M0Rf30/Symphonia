@@ -815,23 +815,23 @@ impl TwinVqDecoder {
 
         read_cb_data(&mut br, bs, &mut bits.main_coeffs, ftype)?;
 
-        for i in 0..channels {
-            for j in 0..sub {
-                for k in 0..fm.bark_n_coef {
-                    bits.bark1[i][j][k] = read_bits(&mut br, fm.bark_n_bit)? as u8;
+        for ch in &mut bits.bark1[..channels] {
+            for sb in &mut ch[..sub] {
+                for coef in &mut sb[..fm.bark_n_coef] {
+                    *coef = read_bits(&mut br, fm.bark_n_bit)? as u8;
                 }
             }
         }
 
-        for i in 0..channels {
-            for j in 0..sub {
-                bits.bark_use_hist[i][j] = read_bits(&mut br, 1)? != 0;
+        for ch in &mut bits.bark_use_hist[..channels] {
+            for hist in &mut ch[..sub] {
+                *hist = read_bits(&mut br, 1)? != 0;
             }
         }
 
         if ftype == FT_LONG {
-            for i in 0..channels {
-                bits.gain_bits[i] = read_bits(&mut br, GAIN_BITS)? as u8;
+            for gain in &mut bits.gain_bits[..channels] {
+                *gain = read_bits(&mut br, GAIN_BITS)? as u8;
             }
         }
         else {
@@ -847,8 +847,8 @@ impl TwinVqDecoder {
             bits.lpc_hist_idx[i] = read_bits(&mut br, mtab.lsp_bit0)? as u8;
             bits.lpc_idx1[i] = read_bits(&mut br, mtab.lsp_bit1)? as u8;
 
-            for j in 0..mtab.lsp_split {
-                bits.lpc_idx2[i][j] = read_bits(&mut br, mtab.lsp_bit2)? as u8;
+            for idx in &mut bits.lpc_idx2[i][..mtab.lsp_split] {
+                *idx = read_bits(&mut br, mtab.lsp_bit2)? as u8;
             }
         }
 

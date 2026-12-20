@@ -721,7 +721,7 @@ impl PacketInfo {
     ///
     /// Returns an out-of-range seek error if the offset does not fit in a `u64`.
     pub fn get_seek_pos(&self, data_start_pos: u64, ts: Timestamp) -> Result<u64> {
-        (ts.get().max(0) as u64 / self.frames_per_block.get())
+        (ts.get().max(0) as u64 / self.frames_per_block)
             .checked_mul(self.block_size.get())
             .and_then(|data_pos| data_start_pos.checked_add(data_pos))
             .ok_or(Error::SeekError(SeekErrorKind::OutOfRange))
@@ -776,7 +776,7 @@ pub fn next_packet(
         Err(err) => return Err(err.into()),
     }
 
-    let blocks_read = packet_buf.len() as u64 / packet_info.block_size.get();
+    let blocks_read = packet_buf.len() as u64 / packet_info.block_size;
 
     if blocks_read == 0 {
         return Ok(None);

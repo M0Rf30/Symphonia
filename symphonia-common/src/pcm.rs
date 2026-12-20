@@ -39,8 +39,7 @@ impl PcmLayout {
         let block_size = NonZero::new(u64::from(block_size))?;
         let frames_per_block = NonZero::new(u64::from(frames_per_block))?;
 
-        let blocks_per_packet =
-            NonZero::new((MAX_FRAMES_PER_PACKET / frames_per_block.get()).max(1))?;
+        let blocks_per_packet = NonZero::new((MAX_FRAMES_PER_PACKET / frames_per_block).max(1))?;
 
         Some(PcmLayout { block_size, frames_per_block, blocks_per_packet })
     }

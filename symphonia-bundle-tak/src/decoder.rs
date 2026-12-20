@@ -251,7 +251,7 @@ fn decode_residues(
         let mut mode = br.get(6) as i32;
         sc.coding_mode[0] = mode as i8;
 
-        for i in 1..wlength {
+        for coding_mode in &mut sc.coding_mode[1..wlength] {
             match br.get_unary(6) {
                 6 => mode = br.get(6) as i32,
                 c @ 3..=5 => {
@@ -263,7 +263,7 @@ fn decode_residues(
                 1 => mode -= 1,
                 _ => (),
             }
-            sc.coding_mode[i] = mode as i8;
+            *coding_mode = mode as i8;
         }
 
         let mut i = 0;
@@ -374,11 +374,11 @@ fn decode_subframe(
         let tmp = psize - u32::from(br.get1());
         let mut x = 0;
 
-        for i in 4..order {
+        for (i, predictor) in sc.predictors.iter_mut().enumerate().take(order).skip(4) {
             if i & 3 == 0 {
                 x = tmp - br.get(2);
             }
-            sc.predictors[i] = br.get_signed(x).wrapping_mul(pscale) as i16;
+            *predictor = br.get_signed(x).wrapping_mul(pscale) as i16;
         }
     }
 
@@ -578,11 +578,11 @@ fn decorrelate(
             let dval2 = br.get1();
 
             let mut code_size = 0;
-            for i in 0..order {
+            for (i, filter) in sc.filter.iter_mut().enumerate().take(order) {
                 if i & 3 == 0 {
                     code_size = 14 - br.get(3);
                 }
-                sc.filter[i] = br.get_signed(code_size) as i16;
+                *filter = br.get_signed(code_size) as i16;
             }
 
             let half = order / 2;

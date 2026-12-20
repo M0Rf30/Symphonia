@@ -426,9 +426,9 @@ fn extract_frame_info(r: &mut BitReader<'_>, c: &mut Chan) -> Option<()> {
                 // VARFIX.
                 fi.borders[0] = abs_border as u8;
                 let mut v = abs_border;
-                for k in 1..=num_rel {
+                for border in &mut fi.borders[1..=num_rel] {
                     v = v + 2 + 2 * r.get(2) as i32;
-                    fi.borders[k] = v as u8;
+                    *border = v as u8;
                 }
                 fi.borders[num_rel + 1] = TIME_SLOTS as u8;
                 let pointer = r.get(pointer_bits(num_rel as u32 + 2)) as usize;
@@ -436,8 +436,8 @@ fn extract_frame_info(r: &mut BitReader<'_>, c: &mut Chan) -> Option<()> {
                     return None;
                 }
                 fi.transient = if pointer >= 2 { pointer as i32 - 1 } else { -1 };
-                for e in 0..num_env {
-                    fi.freq_res[e] = r.get(1) as u8;
+                for res in &mut fi.freq_res[..num_env] {
+                    *res = r.get(1) as u8;
                 }
                 fi.noise_borders[1] = match pointer {
                     0 => fi.borders[1],
@@ -461,9 +461,9 @@ fn extract_frame_info(r: &mut BitReader<'_>, c: &mut Chan) -> Option<()> {
 
             fi.borders[0] = lead as u8;
             let mut v = lead;
-            for k in 1..=n0 {
+            for border in &mut fi.borders[1..=n0] {
                 v = v + 2 + 2 * r.get(2) as i32;
-                fi.borders[k] = v as u8;
+                *border = v as u8;
             }
             fi.borders[num_rel + 1] = trail as u8;
             v = trail;
@@ -476,8 +476,8 @@ fn extract_frame_info(r: &mut BitReader<'_>, c: &mut Chan) -> Option<()> {
                 return None;
             }
             fi.transient = if pointer != 0 { (num_rel + 2 - pointer) as i32 } else { -1 };
-            for e in 0..num_env {
-                fi.freq_res[e] = r.get(1) as u8;
+            for res in &mut fi.freq_res[..num_env] {
+                *res = r.get(1) as u8;
             }
             fi.noise_borders[0] = lead as u8;
             if num_env != 1 {
