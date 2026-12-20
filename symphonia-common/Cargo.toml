@@ -14,7 +14,11 @@ version.workspace = true
 
 [dependencies]
 log = { workspace = true }
-symphonia-core = { version = "0.6.1", path = "../symphonia-core" }
+symphonia-core = { workspace = true }
+
+[dependencies.symphonia-metadata]
+workspace = true
+features = ["flac"]
 
 [lints]
 workspace = true
