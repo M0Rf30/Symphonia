@@ -5,6 +5,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use symphonia_common::mpeg::audio::apev2::{APEV2_FOOTER_LEN, Apev2Footer};
 use symphonia_common::xiph::audio::flac::StreamInfo;
 use symphonia_core::checksum::Crc16Ansi;
 use symphonia_core::errors::{Error, Result};
@@ -203,7 +204,7 @@ impl PacketBuilder {
             }
             else if first.state.total_len > self.get_max_avg_frame_size() {
                 warn!(
-                    "dropping fragment: packet would exeed 4x average historical size of {} bytes",
+                    "dropping fragment: packet would exceed 4x average historical size of {} bytes",
                     self.get_max_avg_frame_size()
                 );
                 true
@@ -229,14 +230,21 @@ impl PacketBuilder {
     fn try_build(&mut self, stream_info: &StreamInfo, frag: Fragment) -> Option<ParsedPacket> {
         let (header, data) = if frag.crc_match {
             // The fragment has a CRC that matches the expected CRC.
-            (frag.parse_header()?, frag.data)
+            match frag.parse_header() {
+                Some(header) => (header, frag.data),
+                None => {
+                    // Do not keep stale fragments after a header error.
+                    self.frags.clear();
+                    return None;
+                }
+            }
         }
         else {
             // The fragment does not have a CRC that matches the expected CRC.
             //
             // For each existing fragment, update its running CRC with the payload of the new
-            // fragment. If an exisiting fragment, denoted as F, after having it's running CRC
-            // updated matches the expected CRC of the new fragment. Then all fragments preceeding F
+            // fragment. If an existing fragment, denoted as F, after having it's running CRC
+            // updated matches the expected CRC of the new fragment. Then all fragments preceding F
             // are discarded, and all fragments from F up-to and including the new fragment are
             // merged to form a packet.
             let start = self.frags.iter_mut().position(|f| f.update(&frag));
@@ -256,7 +264,13 @@ impl PacketBuilder {
 
                 data.extend_from_slice(&frag.data);
 
-                (self.frags[i].parse_header()?, data.into_boxed_slice())
+                match self.frags[i].parse_header() {
+                    Some(header) => (header, data.into_boxed_slice()),
+                    None => {
+                        self.frags.clear();
+                        return None;
+                    }
+                }
             }
             else {
                 // A range of fragments has not been found that forms a packet.
@@ -330,17 +344,16 @@ fn len_without_trailing_tag(buf: &[u8]) -> usize {
         return len - 128;
     }
 
-    // APEv2: a 32-byte footer ending the stream with the magic "APETAGEX". The footer's size field
-    // covers the tag items plus the footer; a matching header (a further 32 bytes) precedes them
-    // when the "has header" flag is set.
-    if len >= 32 && &buf[len - 32..len - 24] == b"APETAGEX" {
-        let size = u32::from_le_bytes([buf[len - 20], buf[len - 19], buf[len - 18], buf[len - 17]])
-            as usize;
-        let flags = u32::from_le_bytes([buf[len - 12], buf[len - 11], buf[len - 10], buf[len - 9]]);
-        let has_header = flags & 0x8000_0000 != 0;
-        let total = size + if has_header { 32 } else { 0 };
-        if total >= 32 && total <= len {
-            return len - total;
+    // APEv2: a 32-byte footer ending the stream. The footer's size field covers the tag items plus
+    // the footer; a matching header (a further 32 bytes) precedes them when the "has header" flag
+    // is set.
+    if let Some(footer) =
+        len.checked_sub(APEV2_FOOTER_LEN).and_then(|p| Apev2Footer::parse(&buf[p..]))
+    {
+        if let Ok(total) = usize::try_from(footer.total_len()) {
+            if total <= len {
+                return len - total;
+            }
         }
     }
 
@@ -371,6 +384,8 @@ pub struct PacketParser {
     fsma: MovingAverage<4>,
     /// Packet builder.
     builder: PacketBuilder,
+    /// Scratch buffer for fragment reads.
+    scratch: Vec<u8>,
 }
 
 impl PacketParser {
@@ -384,7 +399,7 @@ impl PacketParser {
     /// it. If a fragment cannot be read, then the reader has lost synchronization and must be
     /// resynchronized.
     fn try_read_fragment<B>(
-        &self,
+        &mut self,
         reader: &mut B,
         avg_frame_size: usize,
     ) -> Result<Option<Fragment>>
@@ -398,13 +413,23 @@ impl PacketParser {
         // read to synchronize to the next frame header.
         let init_read_size = avg_frame_size.clamp(1024, 32768) + FLAC_MAX_FRAME_HEADER_SIZE;
 
-        // Buffer in which the fragment will be read.
-        let mut buf: Vec<u8> = vec![0; init_read_size];
+        // Scratch buffer in which the fragment will be read. Only the newly grown portion is
+        // zeroed.
+        let mut buf = std::mem::take(&mut self.scratch);
+        if buf.len() < init_read_size {
+            buf.resize(init_read_size, 0);
+        }
 
         // Do the initial read.
         //
         // Note: This will always read atleast a single byte, or return an error (i.e., EOF).
-        let mut end = reader.read_buf(&mut buf)?;
+        let mut end = match reader.read_buf(&mut buf) {
+            Ok(end) => end,
+            Err(err) => {
+                self.scratch = buf;
+                return Err(err.into());
+            }
+        };
 
         // Invariant: The packet parser was synchronized before starting to read_fragment.
         //
@@ -452,6 +477,7 @@ impl PacketParser {
             // been fully read, and the header for the next frame found, then synchronization has
             // been lost.
             if end >= FLAC_MAX_FRAME_SIZE + FLAC_MAX_FRAME_HEADER_SIZE {
+                self.scratch = buf;
                 return Ok(None);
             }
 
@@ -483,10 +509,12 @@ impl PacketParser {
         //     end - size
         // );
 
-        // Truncate the buffer at the start of the new frame header.
-        buf.truncate(size);
+        // The fragment ends at the start of the new frame header.
+        let fragment = Fragment::new(Box::from(&buf[..size]));
 
-        Ok(Some(Fragment::new(buf.into_boxed_slice())))
+        self.scratch = buf;
+
+        Ok(Some(fragment))
     }
 
     /// Reads a fragment using the reader and performs resynchronization when necessary.
@@ -587,8 +615,6 @@ impl PacketParser {
     where
         B: ReadBytes + SeekBuffered,
     {
-        let init_pos = reader.pos();
-
         let mut frame_pos;
 
         let header = loop {
@@ -613,10 +639,9 @@ impl PacketParser {
         // Rewind reader back to the start of the frame.
         reader.seek_buffered(frame_pos);
 
-        // If the reader was moved, soft reset the parser.
-        if init_pos != reader.pos() {
-            self.soft_reset();
-        }
+        // A resync is a discontinuity, even if the reader did not move (e.g., seeking to the first
+        // frame after reading to the end of the stream). Always soft reset the parser.
+        self.soft_reset();
 
         Ok(ResyncInfo {
             ts: sync.ts.try_into().expect("flac timestamp is 36-bits maximum"),
@@ -635,15 +660,22 @@ impl PacketParser {
     }
 }
 
-fn calc_sync_info(stream_info: &StreamInfo, header: &FrameHeader) -> SyncInfo {
-    let is_fixed = stream_info.block_len_max == stream_info.block_len_min;
+/// Returns true if the stream information permits fixed-blocksize (frame number) frames. This is
+/// the case when the minimum and maximum block lengths are equal, or when the minimum is unknown
+/// (0), in which case either blocking strategy is possible.
+fn allows_fixed_blocking(stream_info: &StreamInfo) -> bool {
+    stream_info.block_len_min == stream_info.block_len_max || stream_info.block_len_min == 0
+}
 
+fn calc_sync_info(stream_info: &StreamInfo, header: &FrameHeader) -> SyncInfo {
     let dur = header.block_num_samples;
 
     let ts = match header.block_sequence {
         BlockSequence::BySample(sample) => sample,
-        BlockSequence::ByFrame(frame) if is_fixed => {
-            u64::from(frame) * u64::from(stream_info.block_len_min)
+        BlockSequence::ByFrame(frame) if allows_fixed_blocking(stream_info) => {
+            // The nominal block length of a fixed-blocksize stream is the maximum block length
+            // (equal to the minimum unless the minimum is unknown).
+            u64::from(frame) * u64::from(stream_info.block_len_max)
         }
         BlockSequence::ByFrame(frame) => {
             // This should not happen in practice.
@@ -674,7 +706,8 @@ fn strict_frame_header_check(
         }
     }
 
-    let is_fixed = stream_info.block_len_min == stream_info.block_len_max;
+    let allows_fixed = allows_fixed_blocking(stream_info);
+    let allows_variable = stream_info.block_len_min != stream_info.block_len_max;
 
     // All blocks should have a block length within the stated bounds. However, the last block may
     // be shorter than the minimum.
@@ -695,8 +728,10 @@ fn strict_frame_header_check(
     // information block, and the sequence number (frame number or sample number) is
     // monotonic given the current state.
     let is_monotonic = match header.block_sequence {
-        BlockSequence::BySample(sample) => !is_fixed && (sample > last_seq || sample == 0),
-        BlockSequence::ByFrame(frame) => is_fixed && (u64::from(frame) > last_seq || frame == 0),
+        BlockSequence::BySample(sample) => allows_variable && (sample > last_seq || sample == 0),
+        BlockSequence::ByFrame(frame) => {
+            allows_fixed && (u64::from(frame) > last_seq || frame == 0)
+        }
     };
 
     if !is_monotonic {
@@ -705,7 +740,7 @@ fn strict_frame_header_check(
 
     // Channel assignments.
     let num_frame_channels = match header.channel_assignment {
-        ChannelAssignment::Independant(num) => num,
+        ChannelAssignment::Independent(num) => num,
         ChannelAssignment::LeftSide => 2,
         ChannelAssignment::MidSide => 2,
         ChannelAssignment::RightSide => 2,
@@ -724,7 +759,7 @@ fn may_contain_sync_preamble(buf: &[u8]) -> bool {
     bits::contains_ones_byte_u64(u64::from_ne_bytes(win))
 }
 
-/// Scan for frame synchronization premable, and if one is found, return the position of it in
+/// Scan for frame synchronization preamble, and if one is found, return the position of it in
 /// buf.
 fn scan_for_sync_preamble(buf: &[u8]) -> Option<(usize, u16)> {
     for (p, chunk) in buf.chunks_exact(8).enumerate() {
@@ -739,7 +774,7 @@ fn scan_for_sync_preamble(buf: &[u8]) -> Option<(usize, u16)> {
         let mut sync = 0u16;
 
         // Starting from the beginning of this chunk, read up-to 9 bytes to find the synchronization
-        // preamble. 9 bytes must be read to ensure that if the premable started on the last byte
+        // preamble. 9 bytes must be read to ensure that if the preamble started on the last byte
         // of a chunk, then it will be found.
         for (i, byte) in buf[8 * p..].iter().take(8 + 1).enumerate() {
             sync = (sync << 8) | u16::from(*byte);
@@ -801,6 +836,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_apev2_footer() {
+        let mut footer = Vec::new();
+        footer.extend_from_slice(b"APETAGEX");
+        footer.extend_from_slice(&2000u32.to_le_bytes());
+        footer.extend_from_slice(&0u32.to_le_bytes()); // size smaller than the footer
+        footer.extend_from_slice(&0u32.to_le_bytes());
+        footer.extend_from_slice(&0u32.to_le_bytes());
+        footer.extend_from_slice(&[0u8; 8]);
+        let buf = [vec![9u8; 40], footer.clone()].concat();
+        assert_eq!(len_without_trailing_tag(&buf), buf.len());
+
+        // A footer flagged as a header is not a footer.
+        footer[12..16].copy_from_slice(&32u32.to_le_bytes());
+        footer[20..24].copy_from_slice(&(1u32 << 29).to_le_bytes());
+        let buf = [vec![9u8; 40], footer].concat();
+        assert_eq!(len_without_trailing_tag(&buf), buf.len());
+    }
+
+    #[test]
     fn keeps_untagged_buffer() {
         let buf = vec![0xABu8; 200];
         assert_eq!(len_without_trailing_tag(&buf), buf.len());
@@ -829,5 +883,19 @@ mod tests {
         let mut builder = PacketBuilder::default();
         builder.frags.push(Fragment::new(frame.into_boxed_slice()));
         assert!(builder.recover_final_fragment().is_none());
+    }
+
+    #[test]
+    fn header_error_drops_stale_fragments() {
+        let mut builder = PacketBuilder::default();
+        builder.frags.push(Fragment::new(frame_with_crc(&[1, 2, 3, 4, 5, 6]).into_boxed_slice()));
+
+        // The CRC matches, but the content is not a valid frame header.
+        let bad = Fragment::new(frame_with_crc(&[9, 9, 9, 9, 9, 9]).into_boxed_slice());
+        assert!(bad.crc_match);
+
+        let info = symphonia_common::xiph::audio::flac::StreamInfo::default();
+        assert!(builder.try_build(&info, bad).is_none());
+        assert!(builder.frags.is_empty());
     }
 }
