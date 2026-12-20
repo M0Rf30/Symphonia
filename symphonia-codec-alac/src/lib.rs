@@ -19,15 +19,15 @@
 use std::cmp::min;
 
 use symphonia_core::audio::{
-    AsGenericAudioBufferRef, AudioBuffer, AudioMut, AudioSpec, Channels, GenericAudioBufferRef,
-    layouts,
+    AsGenericAudioBufferRef, Audio, AudioBuffer, AudioMut, AudioSpec, Channels,
+    GenericAudioBufferRef, layouts,
 };
 use symphonia_core::codecs::CodecInfo;
 use symphonia_core::codecs::audio::well_known::CODEC_ID_ALAC;
 use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
 use symphonia_core::codecs::audio::{AudioDecoder, FinalizeResult};
 use symphonia_core::codecs::registry::{RegisterableAudioDecoder, SupportedAudioCodec};
-use symphonia_core::errors::{Result, decode_error, unsupported_error};
+use symphonia_core::errors::{Error, Result, decode_error, unsupported_error};
 use symphonia_core::io::{BitReaderLtr, ReadBitsLtr};
 use symphonia_core::packet::PacketRef;
 use symphonia_core::support_audio_codec;
@@ -53,18 +53,30 @@ const ALAC_ELEM_TAG_END: u32 = 7;
 
 /// Given the current ALAC channel layout, this function will return a mappings of an ALAC
 /// channel number (the index into the array) to a Symphonia `AudioBuffer` channel index.
-fn map_channels(channels: &Channels) -> [u8; 8] {
-    match *channels {
+///
+/// The ALAC channel order is the channel order of the Apple channel layout tag, and the
+/// `AudioBuffer` order is the order of the bits of the channel positions (FL, FR, FC, LFE, RL,
+/// RR, FLC, FRC, RC, ...).
+fn map_channels(channels: &Channels) -> Result<[u8; 8]> {
+    Ok(match *channels {
+        // C
         layouts::CHANNEL_LAYOUT_MONO => [0, 0, 0, 0, 0, 0, 0, 0],
+        // L R
         layouts::CHANNEL_LAYOUT_STEREO => [0, 1, 0, 0, 0, 0, 0, 0],
+        // C L R
         layouts::CHANNEL_LAYOUT_MPEG_3P0_B => [2, 0, 1, 0, 0, 0, 0, 0],
+        // C L R Cs
         layouts::CHANNEL_LAYOUT_MPEG_4P0_B => [2, 0, 1, 3, 0, 0, 0, 0],
+        // C L R Ls Rs
         layouts::CHANNEL_LAYOUT_MPEG_5P0_D => [2, 0, 1, 3, 4, 0, 0, 0],
+        // C L R Ls Rs LFE
         layouts::CHANNEL_LAYOUT_MPEG_5P1_D => [2, 0, 1, 4, 5, 3, 0, 0],
-        layouts::CHANNEL_LAYOUT_AAC_6P1 => [2, 0, 1, 5, 6, 4, 3, 0],
-        layouts::CHANNEL_LAYOUT_MPEG_7P1_B => [2, 4, 5, 0, 1, 6, 7, 3],
-        _ => unreachable!(),
-    }
+        // C L R Ls Rs Cs LFE
+        layouts::CHANNEL_LAYOUT_AAC_6P1 => [2, 0, 1, 4, 5, 6, 3, 0],
+        // C Lc Rc L R Ls Rs LFE
+        layouts::CHANNEL_LAYOUT_MPEG_7P1_B => [2, 6, 7, 0, 1, 4, 5, 3],
+        _ => return decode_error("alac: unsupported channel layout"),
+    })
 }
 
 #[derive(Debug)]
@@ -157,6 +169,11 @@ impl ElementChannel {
 
                 mb = 0;
                 zero_run_end = i + 1 + zeros as usize;
+
+                // A run of zeros must not extend past the end of the frame.
+                if zero_run_end > out_len {
+                    return decode_error("alac: zero run exceeds frame length");
+                }
             }
         }
         Ok(())
@@ -168,9 +185,14 @@ impl ElementChannel {
             return decode_error("alac: invalid mode");
         }
 
-        // An order of 0 indicates no prediction is done (the residuals are the samples).
         // If the output buffer is empty, there is nothing to predict.
-        if self.lpc_order == 0 || out.is_empty() {
+        if out.is_empty() {
+            return Ok(());
+        }
+
+        // An order of 0 indicates no regular prediction is done (the residuals are the samples),
+        // unless the mode requests the additional first-order pass.
+        if self.lpc_order == 0 && self.mode != 15 {
             return Ok(());
         }
 
@@ -179,16 +201,31 @@ impl ElementChannel {
         // clipped.
         let num_clip_bits = 32 - self.bps;
 
-        // An order of 31, or a mode of 15, are special cases where the predictor runs twice. The
-        // first-pass uses a first-order prediction. The second pass is then the regular prediction
-        // using the coefficients from the bitstream.
-        if self.lpc_order == 31 || self.mode == 15 {
+        // An order of 31 is a special case where only a simple first-order prediction is run. The
+        // coefficients in the bitstream (if any) are ignored. See `unpc_block` in the Apple
+        // reference decoder (matrixlib/dp_dec.c) and `lpc_prediction` in FFmpeg's alac.c.
+        if self.lpc_order == 31 {
+            for i in 1..out.len() {
+                out[i] = clip_msbs(out[i].wrapping_add(out[i - 1]), num_clip_bits);
+            }
+            return Ok(());
+        }
+
+        // A mode of 15 is a special case where the predictor runs twice. The first-pass uses a
+        // first-order prediction. The second pass is then the regular prediction using the
+        // coefficients from the bitstream.
+        if self.mode == 15 {
             for i in 1..out.len() {
                 out[i] = clip_msbs(out[i].wrapping_add(out[i - 1]), num_clip_bits);
             }
         }
 
         let order = self.lpc_order as usize;
+
+        // With no coefficients, the second pass is a plain copy.
+        if order == 0 {
+            return Ok(());
+        }
 
         // Process warm-up samples.
         // The loop is bounded by `out.len()` to prevent out-of-bounds access if the frame is
@@ -205,7 +242,7 @@ impl ElementChannel {
             // Value of the output sample before prediction (the residual or difference).
             let mut res = out[i];
 
-            // Value of the sample preceeding the first past sample.
+            // Value of the sample preceding the first past sample.
             let past0 = out[i - order - 1];
 
             // Run the FIR filter.
@@ -213,7 +250,7 @@ impl ElementChannel {
                 .iter()
                 .rev()
                 .zip(&out[i - order..i])
-                .map(|(&coeff, &s)| coeff.wrapping_mul(s - past0))
+                .map(|(&coeff, &s)| coeff.wrapping_mul(s.wrapping_sub(past0)))
                 .fold(0i32, |sum, s| sum.wrapping_add(s));
 
             // Rewrite `1 << (self.shift - 1)` as `(1 << self.shift) >> 1` to prevent overflowing
@@ -230,12 +267,14 @@ impl ElementChannel {
                 if res > 0 {
                     // Positive residual case.
                     for (j, (coeff, &sample)) in iter {
-                        let val = past0 - sample;
+                        let val = past0.wrapping_sub(sample);
                         let sign = val.signum();
 
-                        *coeff -= sign;
+                        *coeff = coeff.wrapping_sub(sign);
 
-                        res -= (1 + j as i32) * ((sign * val) >> self.shift);
+                        res = res.wrapping_sub(
+                            (1 + j as i32).wrapping_mul(sign.wrapping_mul(val) >> self.shift),
+                        );
 
                         if res <= 0 {
                             break;
@@ -245,12 +284,14 @@ impl ElementChannel {
                 else {
                     // Negative residual case.
                     for (j, (coeff, &sample)) in iter {
-                        let val = past0 - sample;
+                        let val = past0.wrapping_sub(sample);
                         let sign = val.signum();
 
-                        *coeff += sign;
+                        *coeff = coeff.wrapping_add(sign);
 
-                        res -= (1 + j as i32) * ((-sign * val) >> self.shift);
+                        res = res.wrapping_sub(
+                            (1 + j as i32).wrapping_mul((-sign).wrapping_mul(val) >> self.shift),
+                        );
 
                         if res >= 0 {
                             break;
@@ -266,7 +307,7 @@ impl ElementChannel {
 
 /// Apple Lossless Audio Codec (ALAC) decoder.
 pub struct AlacDecoder {
-    /// Codec paramters.
+    /// Codec parameters.
     params: AudioCodecParameters,
     /// A temporary buffer to store the tail bits while decoding an element with a bit-shift > 0. If
     /// `config.num_channels` > 1, then this buffer must be 2x the frame length.
@@ -275,10 +316,12 @@ pub struct AlacDecoder {
     config: MagicCookie,
     /// Output buffer.
     buf: AudioBuffer<i32>,
+    /// Decoder options.
+    opts: AudioDecoderOptions,
 }
 
 impl AlacDecoder {
-    pub fn try_new(params: &AudioCodecParameters, _opts: &AudioDecoderOptions) -> Result<Self> {
+    pub fn try_new(params: &AudioCodecParameters, opts: &AudioDecoderOptions) -> Result<Self> {
         // Verify codec ID.
         if params.codec != CODEC_ID_ALAC {
             return unsupported_error("alac: invalid codec");
@@ -291,6 +334,11 @@ impl AlacDecoder {
         else {
             return unsupported_error("alac: missing extra data");
         };
+
+        // ALAC defines only 16, 20, 24, and 32-bit source bit-depths.
+        if !matches!(cookie.bit_depth, 16 | 20 | 24 | 32) {
+            return unsupported_error("alac: unsupported bit depth");
+        }
 
         // Limit the frame length to a reasonable value to prevent a single, 4-byte integer
         // value from crashing the entire application via memory exhaustion.
@@ -310,13 +358,19 @@ impl AlacDecoder {
         params.with_sample_rate(cookie.sample_rate);
         params.with_bits_per_sample(u32::from(cookie.bit_depth));
 
-        Ok(AlacDecoder { params, tail_bits: vec![0; max_tail_values], buf, config: cookie })
+        Ok(AlacDecoder {
+            params,
+            tail_bits: vec![0; max_tail_values],
+            buf,
+            config: cookie,
+            opts: *opts,
+        })
     }
 
     fn decode_inner(&mut self, packet: &PacketRef<'_>) -> Result<()> {
         let mut bs = BitReaderLtr::new(packet.data);
 
-        let channel_map = map_channels(&self.config.channels);
+        let channel_map = map_channels(&self.config.channels)?;
         let num_channels = self.config.num_channels as usize;
         let mut next_channel = 0;
         let mut num_frames = 0;
@@ -333,7 +387,7 @@ impl AlacDecoder {
                     let out0 = self
                         .buf
                         .plane_mut(channel_map[next_channel] as usize)
-                        .expect("invalid channel map");
+                        .ok_or(Error::DecodeError("alac: invalid channel map"))?;
 
                     num_frames =
                         decode_sce_or_cpe(&self.config, &mut bs, &mut self.tail_bits, out0, None)?;
@@ -353,7 +407,7 @@ impl AlacDecoder {
                             channel_map[next_channel + 0] as usize,
                             channel_map[next_channel + 1] as usize,
                         )
-                        .expect("invalid channel map");
+                        .ok_or(Error::DecodeError("alac: invalid channel map"))?;
 
                     num_frames = decode_sce_or_cpe(
                         &self.config,
@@ -370,9 +424,8 @@ impl AlacDecoder {
                     let align_flag = bs.read_bool()?;
 
                     let count = match bs.read_bits_leq32(8)? {
-                        val @ 0..=254 => val,
-                        val @ 255 => val + bs.read_bits_leq32(8)?,
-                        _ => unreachable!(),
+                        255 => 255 + bs.read_bits_leq32(8)?,
+                        val => val,
                     };
 
                     if align_flag {
@@ -383,19 +436,19 @@ impl AlacDecoder {
                 }
                 ALAC_ELEM_TAG_FIL => {
                     let count = match bs.read_bits_leq32(4)? {
-                        val @ 0..=14 => val,
-                        val @ 15 => val + bs.read_bits_leq32(8)? - 1,
-                        _ => unreachable!(),
+                        15 => 14 + bs.read_bits_leq32(8)?,
+                        val => val,
                     };
 
                     bs.ignore_bits(8 * count)?;
                 }
                 ALAC_ELEM_TAG_CCE | ALAC_ELEM_TAG_PCE => {
-                    // These elements are unsupported in ALAC version 0.
+                    // These elements are unsupported in ALAC version 0. Apple's reference decoder
+                    // (ALACDecoder.cpp) also rejects them with kALAC_ParamError.
                     return decode_error("alac: unsupported element");
                 }
                 ALAC_ELEM_TAG_END => break,
-                _ => unreachable!(),
+                _ => return decode_error("alac: invalid element tag"),
             }
 
             // Exit if all channels are decoded.
@@ -413,6 +466,20 @@ impl AlacDecoder {
 
         if shift > 0 {
             self.buf.apply(|sample| sample << shift);
+        }
+
+        // Trim gaps.
+        //
+        // The last frame of a stream may be shorter than the block duration the container
+        // advertises (the element header carries the real sample count). Therefore, rather than
+        // blindly removing `trim_end` frames, keep the valid frames
+        // `[trim_start, trim_start + dur)` of the decoded buffer.
+        if self.opts.gapless && (packet.trim_start.get() != 0 || packet.trim_end.get() != 0) {
+            let start = packet.trim_start.get() as usize;
+            let valid_end = start.saturating_add(packet.dur.get() as usize);
+            let end = self.buf.frames().saturating_sub(valid_end);
+
+            self.buf.trim(start, end);
         }
 
         Ok(())
@@ -483,10 +550,8 @@ fn decode_sce_or_cpe<B: ReadBitsLtr>(
     // Element instance tag.
     let _elem_instance_tag = bs.read_bits_leq32(4)?;
 
-    // Unused header bits.
-    if bs.read_bits_leq32(12)? != 0 {
-        return decode_error("alac: unused header bits not 0");
-    };
+    // Unused header bits. The Apple reference decoder and FFmpeg both ignore their value.
+    bs.ignore_bits(12)?;
 
     let is_partial_frame = bs.read_bool()?;
     let shift = 8 * bs.read_bits_leq32(2)? as u8;
@@ -551,8 +616,8 @@ fn decode_sce_or_cpe<B: ReadBitsLtr>(
             elem1.predict(&mut out1[..num_samples])?;
 
             if mid_side_weight != 0 {
-                // mid_side_shift should not be bigger than 31 bits as we are shifting i32 to the right
-                // TODO Validate whether it should also not be greater than config.bit_depth.
+                // mid_side_shift should not be bigger than 31 bits as we are shifting i32 to the
+                // right. Neither Apple's reference decoder nor FFmpeg limits it by the bit depth.
                 if mid_side_shift > 31 {
                     return decode_error("alac: mid_side_shift is greater than 31 bit");
                 }
@@ -666,7 +731,149 @@ fn decorrelate_mid_side(out0: &mut [i32], out1: &mut [i32], weight: i32, shift: 
     assert!(out0.len() == out1.len());
 
     for (s0, s1) in out0.iter_mut().zip(out1.iter_mut()) {
-        *s0 = *s0 + *s1 - ((*s1 * weight) >> shift);
-        *s1 = *s0 - *s1;
+        let m = s0.wrapping_add(*s1).wrapping_sub(s1.wrapping_mul(weight) >> shift);
+        *s1 = m.wrapping_sub(*s1);
+        *s0 = m;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symphonia_core::audio::Position as P;
+
+    /// Verify the map of a layout against the Apple channel order of its layout tag.
+    fn check(layout: Channels, apple_order: &[P]) {
+        let Channels::Positioned(set) = layout
+        else {
+            panic!("not positioned")
+        };
+        assert_eq!(apple_order.len(), set.bits().count_ones() as usize);
+
+        let map = map_channels(&layout).unwrap();
+
+        for (i, pos) in apple_order.iter().enumerate() {
+            // The buffer index is the rank of the position within the layout.
+            assert!(set.contains(*pos));
+            let idx = (set.bits() & (pos.bits() - 1)).count_ones() as u8;
+            assert_eq!(map[i], idx, "alac channel {i} ({pos:?})");
+        }
+    }
+
+    #[test]
+    fn verify_unsupported_channel_layout_is_an_error() {
+        assert!(map_channels(&layouts::CHANNEL_LAYOUT_2P1).is_err());
+        assert!(map_channels(&Channels::Discrete(3)).is_err());
+    }
+
+    #[test]
+    fn verify_channel_maps() {
+        check(layouts::CHANNEL_LAYOUT_MONO, &[P::FRONT_CENTER]);
+        check(layouts::CHANNEL_LAYOUT_STEREO, &[P::FRONT_LEFT, P::FRONT_RIGHT]);
+        check(
+            layouts::CHANNEL_LAYOUT_MPEG_3P0_B,
+            &[P::FRONT_CENTER, P::FRONT_LEFT, P::FRONT_RIGHT],
+        );
+        check(
+            layouts::CHANNEL_LAYOUT_MPEG_4P0_B,
+            &[P::FRONT_CENTER, P::FRONT_LEFT, P::FRONT_RIGHT, P::REAR_CENTER],
+        );
+        check(
+            layouts::CHANNEL_LAYOUT_MPEG_5P0_D,
+            &[P::FRONT_CENTER, P::FRONT_LEFT, P::FRONT_RIGHT, P::REAR_LEFT, P::REAR_RIGHT],
+        );
+        check(
+            layouts::CHANNEL_LAYOUT_MPEG_5P1_D,
+            &[P::FRONT_CENTER, P::FRONT_LEFT, P::FRONT_RIGHT, P::REAR_LEFT, P::REAR_RIGHT, P::LFE1],
+        );
+        check(
+            layouts::CHANNEL_LAYOUT_AAC_6P1,
+            &[
+                P::FRONT_CENTER,
+                P::FRONT_LEFT,
+                P::FRONT_RIGHT,
+                P::REAR_LEFT,
+                P::REAR_RIGHT,
+                P::REAR_CENTER,
+                P::LFE1,
+            ],
+        );
+        check(
+            layouts::CHANNEL_LAYOUT_MPEG_7P1_B,
+            &[
+                P::FRONT_CENTER,
+                P::FRONT_LEFT_CENTER,
+                P::FRONT_RIGHT_CENTER,
+                P::FRONT_LEFT,
+                P::FRONT_RIGHT,
+                P::REAR_LEFT,
+                P::REAR_RIGHT,
+                P::LFE1,
+            ],
+        );
+        assert_eq!(
+            map_channels(&layouts::CHANNEL_LAYOUT_AAC_6P1).unwrap()[..7],
+            [2, 0, 1, 4, 5, 6, 3]
+        );
+    }
+
+    #[test]
+    fn verify_predict_wraps_on_extreme_residuals() {
+        let mut lpc_coeffs = [0; 32];
+        lpc_coeffs[0] = 1;
+        lpc_coeffs[1] = 1;
+        let mut ch = ElementChannel {
+            bps: 32,
+            kb: 0,
+            mb: 0,
+            mode: 0,
+            shift: 0,
+            pb_factor: 0,
+            lpc_order: 2,
+            lpc_coeffs,
+        };
+        let mut out = [i32::MIN, -1, 0, 5, -5];
+        ch.predict(&mut out).unwrap();
+    }
+
+    fn channel(mode: u32, lpc_order: u32, coeff0: i32) -> ElementChannel {
+        let mut lpc_coeffs = [0; 32];
+        lpc_coeffs[0] = coeff0;
+        ElementChannel {
+            bps: 16,
+            kb: 0,
+            mb: 0,
+            mode,
+            shift: 0,
+            pb_factor: 0,
+            lpc_order,
+            lpc_coeffs,
+        }
+    }
+
+    #[test]
+    fn verify_predict_order_31_is_first_order_only() {
+        // Coefficients must be ignored for order 31.
+        let mut out = [
+            1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+            1, 1, 1, 1, 1,
+        ];
+        channel(0, 31, 100).predict(&mut out).unwrap();
+        let expect: Vec<i32> = (1..=out.len() as i32).collect();
+        assert_eq!(&out[..], &expect[..]);
+    }
+
+    #[test]
+    fn verify_predict_mode_15_order_0_is_first_order_only() {
+        let mut out = [1, 1, 1, 1, 1];
+        channel(15, 0, 0).predict(&mut out).unwrap();
+        assert_eq!(out, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn verify_mid_side_wraps_on_extreme_values() {
+        let mut a = [i32::MAX, i32::MIN];
+        let mut b = [i32::MAX, i32::MAX];
+        decorrelate_mid_side(&mut a, &mut b, i32::MAX, 0);
     }
 }
