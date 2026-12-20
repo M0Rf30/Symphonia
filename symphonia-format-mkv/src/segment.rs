@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use symphonia_core::codecs::video::VideoExtraData;
@@ -25,9 +24,9 @@ use symphonia_core::units::{Duration, Time, TimeBase, Timestamp};
 use crate::ebml::{EbmlElement, EbmlElementHeader, EbmlError, EbmlIterator, ReadEbml, Result};
 use crate::schema::{MkvElement, MkvSchema};
 use crate::sub_fields::*;
-use crate::tags::{TagContext, Target, make_raw_tags, map_std_tag};
+use crate::tags::{TagContext, Target, make_raw_tags, map_std_tag, resolve_target};
 
-const MKV_METADATA_INFO: MetadataInfo = MetadataInfo {
+pub(crate) const MKV_METADATA_INFO: MetadataInfo = MetadataInfo {
     metadata: METADATA_ID_MATROSKA,
     short_name: "mkv",
     long_name: "Matroska / WebM",
@@ -114,27 +113,44 @@ impl MatroskaTicks {
         self.0
     }
 
-    /// Convert `self` into Segment ticks using the segment timebase.
-    ///
-    /// The Segment timebase is the media timebase.
-    #[inline]
-    pub fn into_segment_ticks(self, segment_time_base: TimeBase) -> SegmentTicks {
-        // The timebase may have been reduced so it is not possible to assume a 1_000_000_000
-        // denominator.
-        let factor = (1_000_000_000 * u64::from(segment_time_base.numer.get()))
-            / u64::from(segment_time_base.denom.get());
-        SegmentTicks(self.0 / factor)
-    }
-
-    /// Convert `self` into Track ticks using the track timebase.
+    /// Convert `self` into Track ticks using the track timebase, rounding down.
     #[inline]
     pub fn into_track_ticks(self, track_time_base: TimeBase) -> TrackTicks {
         // The timebase may have been reduced so it is not possible to assume a 1_000_000_000
         // denominator.
-        let factor = (1_000_000_000 * u64::from(track_time_base.numer.get()))
-            / u64::from(track_time_base.denom.get());
-        TrackTicks(self.0 / factor)
+        let ticks = u128::from(self.0) * u128::from(track_time_base.denom.get())
+            / (1_000_000_000 * u128::from(track_time_base.numer.get()));
+        TrackTicks(u64::try_from(ticks).unwrap_or(u64::MAX))
     }
+
+    /// Convert `self` (true nanoseconds) directly into a sample count at `sample_rate`,
+    /// bypassing the Track tick domain entirely. Used for a codec's mandatory gapless-trim
+    /// delay (e.g. Opus's `CodecDelay`/priming samples), which must be sample-accurate: Track
+    /// ticks are only millisecond-granularity for the common `TimestampScale` of 1,000,000 ns,
+    /// which would otherwise truncate/round a delay like 6.5ms (312 samples @ 48kHz) to a lossy
+    /// whole-millisecond value.
+    #[inline]
+    pub fn into_samples(self, sample_rate: u32) -> u64 {
+        ((u128::from(self.0) * u128::from(sample_rate) + 500_000_000) / 1_000_000_000) as u64
+    }
+}
+
+/// Convert a (signed) number of nanoseconds into ticks of the timebase, rounding to the nearest
+/// tick. Returns `None` if the result cannot be represented.
+pub(crate) fn nanos_to_ticks(nanos: i128, time_base: TimeBase) -> Option<i64> {
+    let num = nanos.checked_mul(i128::from(time_base.denom.get()))?;
+    let den = 1_000_000_000 * i128::from(time_base.numer.get());
+
+    // Round half away from zero.
+    let ticks = if num >= 0 { (num + den / 2) / den } else { -((-num + den / 2) / den) };
+
+    i64::try_from(ticks).ok()
+}
+
+/// Convert a (signed) number of ticks of the timebase into nanoseconds, rounding down.
+pub(crate) fn ticks_to_nanos(ticks: i64, time_base: TimeBase) -> i128 {
+    (i128::from(ticks) * 1_000_000_000 * i128::from(time_base.numer.get()))
+        .div_euclid(i128::from(time_base.denom.get()))
 }
 
 impl From<u64> for MatroskaTicks {
@@ -177,6 +193,14 @@ impl From<NonZeroU64> for NonZeroMatroskaTicks {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SignedMatroskaTicks(i64);
 
+impl SignedMatroskaTicks {
+    /// Get the underlying value.
+    #[inline]
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
 impl From<i64> for SignedMatroskaTicks {
     #[inline]
     fn from(value: i64) -> Self {
@@ -196,15 +220,6 @@ impl SegmentTicks {
     #[inline]
     pub const fn get(self) -> u64 {
         self.0
-    }
-
-    /// Convert `self` into Track ticks using the track's timestamp scale.
-    #[inline]
-    pub fn into_track_ticks(self, track_timestamp_scale: f64) -> TrackTicks {
-        if track_timestamp_scale == 1.0 {
-            return TrackTicks(self.0);
-        }
-        TrackTicks((self.0 as f64 * track_timestamp_scale).round() as u64)
     }
 }
 
@@ -255,12 +270,6 @@ impl TrackTicks {
         self.0
     }
 
-    /// Try to convert into signed Track ticks.
-    #[inline]
-    pub fn try_into_signed(self) -> Option<SignedTrackTicks> {
-        self.0.try_into().map(SignedTrackTicks).ok()
-    }
-
     /// Convert into a `Duration`.
     #[inline]
     pub fn into_dur(self) -> Duration {
@@ -301,31 +310,10 @@ impl SignedTrackTicks {
         Timestamp::new(self.0)
     }
 
-    /// Add the provided signed track ticks to `self`, returning `None` if an overflow occurred.
-    #[inline]
-    pub fn checked_add(self, other: Self) -> Option<Self> {
-        self.0.checked_add(other.0).map(SignedTrackTicks)
-    }
-
     /// Add the provided track ticks to `self`, returning `None` if an overflow occurred.
     #[inline]
     pub fn checked_add_unsigned(self, other: TrackTicks) -> Option<Self> {
         self.0.checked_add_unsigned(other.0).map(SignedTrackTicks)
-    }
-
-    /// Subtract the provided track ticks to `self`, returning `None` if an overflow occurred.
-    #[inline]
-    pub fn checked_sub_unsigned(self, other: TrackTicks) -> Option<Self> {
-        self.0.checked_sub_unsigned(other.0).map(SignedTrackTicks)
-    }
-
-    /// Try to convert Segment ticks to Matroska ticks using the track timebase.
-    #[inline]
-    pub fn try_into_matroska_ticks(self, track_time_base: TimeBase) -> Option<MatroskaTicks> {
-        if self.0.is_negative() {
-            return None;
-        }
-        (self.0 as u64).checked_mul(u64::from(track_time_base.numer.get())).map(MatroskaTicks)
     }
 }
 
@@ -367,6 +355,7 @@ pub(crate) struct TrackElement {
     pub(crate) track_timestamp_scale: f64,
     pub(crate) seek_pre_roll: MatroskaTicks,
     pub(crate) flags: TrackFlags,
+    pub(crate) content_encodings: Vec<ContentEncodingElement>,
 }
 
 impl EbmlElement<MkvSchema> for TrackElement {
@@ -383,6 +372,7 @@ impl EbmlElement<MkvSchema> for TrackElement {
         let mut codec_id = None;
         let mut codec_private = None;
         let mut codec_delay = None;
+        let mut content_encodings = Vec::new();
         let mut default_duration = None;
         let mut default_decoded_field_duration = None;
         let mut track_timestamp_scale = None;
@@ -424,6 +414,10 @@ impl EbmlElement<MkvSchema> for TrackElement {
                 MkvElement::CodecDelay => {
                     // Mandatory element. Schema-defined default is 0.
                     codec_delay = it.read_u64()?.map(MatroskaTicks);
+                }
+                MkvElement::ContentEncodings => {
+                    // Non-mandatory element.
+                    content_encodings = it.read_master_element::<ContentEncodingsElement>()?.0;
                 }
                 MkvElement::Audio => {
                     // Non-mandatory element.
@@ -534,7 +528,121 @@ impl EbmlElement<MkvSchema> for TrackElement {
             track_timestamp_scale,
             seek_pre_roll,
             flags,
+            content_encodings,
         })
+    }
+}
+
+/// The `ContentEncodings` of a track, in the order they appear in the file.
+#[derive(Debug)]
+pub(crate) struct ContentEncodingsElement(Vec<ContentEncodingElement>);
+
+impl EbmlElement<MkvSchema> for ContentEncodingsElement {
+    const TYPE: MkvElement = MkvElement::ContentEncodings;
+
+    fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, hdr: &MkvEbmlElementHeader) -> Result<Self> {
+        let mut encodings = Vec::new();
+
+        while let Some(child) = it.next_header()? {
+            match child.element_type() {
+                MkvElement::ContentEncoding => {
+                    encodings.push(it.read_master_element()?);
+                }
+                other => {
+                    log::debug!("ignored {:?} child {:?}", hdr.element_type(), other);
+                }
+            }
+        }
+
+        Ok(Self(encodings))
+    }
+}
+
+/// `ContentCompAlgo` value of zlib compression.
+pub(crate) const COMP_ALGO_ZLIB: u64 = 0;
+/// `ContentCompAlgo` value of bzlib (bzip2) compression.
+pub(crate) const COMP_ALGO_BZLIB: u64 = 1;
+/// `ContentCompAlgo` value of lzo1x compression.
+pub(crate) const COMP_ALGO_LZO: u64 = 2;
+/// `ContentCompAlgo` value of header stripping.
+pub(crate) const COMP_ALGO_HEADER_STRIPPING: u64 = 3;
+
+/// A `ContentEncoding` of a track: a transformation of the content of the track's frames (or of
+/// its `CodecPrivate`) that the demuxer must undo.
+#[derive(Debug)]
+pub(crate) struct ContentEncodingElement {
+    /// The order the encodings were applied in. Encodings are undone in decreasing order.
+    pub(crate) order: u64,
+    /// A bit set of the contents encoded: 1 is the frames, 2 is `CodecPrivate`, 4 is the next
+    /// `ContentEncoding`.
+    pub(crate) scope: u64,
+    /// `true` if the encoding is encryption instead of compression.
+    pub(crate) encrypted: bool,
+    /// The compression algorithm. Zlib (0) if absent (RFC 9559 section 5.1.4.1.31.6).
+    pub(crate) comp_algo: u64,
+    /// The compression settings. For header stripping, the bytes stripped from every frame.
+    pub(crate) comp_settings: Option<Box<[u8]>>,
+}
+
+#[derive(Debug)]
+struct ContentCompressionElement {
+    algo: u64,
+    settings: Option<Box<[u8]>>,
+}
+
+impl EbmlElement<MkvSchema> for ContentCompressionElement {
+    const TYPE: MkvElement = MkvElement::ContentCompression;
+
+    fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, hdr: &MkvEbmlElementHeader) -> Result<Self> {
+        let mut algo = COMP_ALGO_ZLIB;
+        let mut settings = None;
+
+        while let Some(child) = it.next_header()? {
+            match child.element_type() {
+                MkvElement::ContentCompAlgo => algo = it.read_u64_default(COMP_ALGO_ZLIB)?,
+                MkvElement::ContentCompSettings => settings = Some(it.read_binary()?),
+                other => {
+                    log::debug!("ignored {:?} child {:?}", hdr.element_type(), other);
+                }
+            }
+        }
+
+        Ok(Self { algo, settings })
+    }
+}
+
+impl EbmlElement<MkvSchema> for ContentEncodingElement {
+    const TYPE: MkvElement = MkvElement::ContentEncoding;
+
+    fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, hdr: &MkvEbmlElementHeader) -> Result<Self> {
+        // All mandatory elements have defaults: order 0, scope 1, type 0 (compression).
+        let mut order = 0;
+        let mut scope = 1;
+        let mut encrypted = false;
+        let mut comp_algo = COMP_ALGO_ZLIB;
+        let mut comp_settings = None;
+
+        while let Some(child) = it.next_header()? {
+            match child.element_type() {
+                MkvElement::ContentEncodingOrder => order = it.read_u64_default(0)?,
+                MkvElement::ContentEncodingScope => scope = it.read_u64_default(1)?,
+                MkvElement::ContentEncodingType => encrypted = it.read_u64_default(0)? == 1,
+                MkvElement::ContentEncryption => {
+                    // The key and algorithm are irrelevant: the contents cannot be recovered.
+                    encrypted = true;
+                }
+                MkvElement::ContentCompression => {
+                    let comp = it.read_master_element::<ContentCompressionElement>()?;
+                    comp_algo = comp.algo;
+                    comp_settings = comp.settings;
+                }
+                other => {
+                    log::debug!("ignored {:?} child {:?}", hdr.element_type(), other);
+                }
+            }
+        }
+
+        Ok(Self { order, scope, encrypted, comp_algo, comp_settings })
     }
 }
 
@@ -688,7 +796,7 @@ impl EbmlElement<MkvSchema> for BlockAdditionMappingElement {
                     block_add_id_type = it.read_u64()?;
                 }
                 MkvElement::BlockAddIdExtraData => {
-                    // Non-manadatory element. Interpret block addition type ID as FourCC.
+                    // Non-mandatory element. Interpret block addition type ID as FourCC.
                     match &u32::to_be_bytes(block_add_id_type.unwrap_or(0) as u32) {
                         b"dvcC" | b"dvvC" => {
                             extra_data = Some(VideoExtraData {
@@ -968,7 +1076,7 @@ impl EbmlElement<MkvSchema> for EbmlHeaderElement {
 pub(crate) struct InfoElement {
     pub(crate) timestamp_scale: NonZeroU64,
     pub(crate) duration: Option<FloatingPointSegmentTicks>,
-    title: Option<Box<str>>,
+    pub(crate) title: Option<Box<str>>,
     muxing_app: Box<str>,
     writing_app: Box<str>,
 }
@@ -1063,6 +1171,10 @@ impl EbmlElement<MkvSchema> for CuesElement {
             }
         }
 
+        // Cue points should be in time order, but are not guaranteed to be: seeking depends on the
+        // order. The sort is stable so points with equal time keep their file order.
+        points.sort_by_key(|point: &CuePointElement| point.time.get());
+
         Ok(Self { points: points.into_boxed_slice() })
     }
 }
@@ -1072,7 +1184,8 @@ impl EbmlElement<MkvSchema> for CuesElement {
 pub(crate) struct CuePointElement {
     /// Time in segment ticks.
     pub(crate) time: MatroskaTicks,
-    pub(crate) positions: CueTrackPositionsElement,
+    /// The positions of the cue point, one for each track it is for (at least one).
+    pub(crate) positions: Box<[CueTrackPositionsElement]>,
 }
 
 impl EbmlElement<MkvSchema> for CuePointElement {
@@ -1080,7 +1193,7 @@ impl EbmlElement<MkvSchema> for CuePointElement {
 
     fn read<R: ReadEbml>(it: &mut MkvEbmlIterator<R>, hdr: &MkvEbmlElementHeader) -> Result<Self> {
         let mut time = None;
-        let mut positions = None;
+        let mut positions = Vec::new();
 
         while let Some(child) = it.next_header()? {
             match child.element_type() {
@@ -1089,8 +1202,8 @@ impl EbmlElement<MkvSchema> for CuePointElement {
                     time = Some(MatroskaTicks(it.read_u64_no_default()?));
                 }
                 MkvElement::CueTrackPositions => {
-                    // Mandatory element.
-                    positions = Some(it.read_master_element()?);
+                    // Mandatory element, one or more: each is for a different track.
+                    positions.push(it.read_master_element()?);
                 }
                 other => {
                     // Unexpected child element.
@@ -1099,9 +1212,13 @@ impl EbmlElement<MkvSchema> for CuePointElement {
             }
         }
 
+        if positions.is_empty() {
+            return Err(EbmlError::ElementError("mkv: missing positions in cue"));
+        }
+
         Ok(Self {
             time: time.ok_or(EbmlError::ElementError("mkv: missing time in cue"))?,
-            positions: positions.ok_or(EbmlError::ElementError("mkv: missing positions in cue"))?,
+            positions: positions.into_boxed_slice(),
         })
     }
 }
@@ -1142,7 +1259,7 @@ impl EbmlElement<MkvSchema> for CueTrackPositionsElement {
                 }
                 MkvElement::CueDuration => {
                     // Cue duration is not required but are so numerous we don't want to log them
-                    // as unexpected elements, or when they're skipped. Explictly skip to silence.
+                    // as unexpected elements, or when they're skipped. Explicitly skip to silence.
                     // logs.
                     it.skip_data()?;
                 }
@@ -1321,18 +1438,14 @@ impl TagsElement {
         // or target level should be last. This sort is stable so tag elements at the same target
         // level will be in the same relative position as they were read.
         self.tags.sort_by_key(|tag| {
-            tag.targets.as_ref().map(|targets| targets.target_type_value).unwrap_or(u64::MAX)
+            resolve_target(tag.targets.as_ref()).map(|target| target.value).unwrap_or(u64::MAX)
         });
 
         for tag in self.tags {
-            // Tag context for the current tag element.
-            let ctx = TagContext {
-                is_video,
-                target: tag.targets.as_ref().map(|t| Target {
-                    value: t.target_type_value,
-                    name: t.target_type.clone().map(Rc::new),
-                }),
-            };
+            // Tag context for the current tag element. Note: `resolve_target` treats a `Targets`
+            // element with neither an explicit `TargetTypeValue` nor any UID as fully untargeted
+            // (`None`), rather than defaulting to ALBUM (level 50), matching real-world encoders.
+            let ctx = TagContext { is_video, target: resolve_target(tag.targets.as_ref()) };
 
             // Generate a vector of raw tags from simple tag elements. This vector will be appended
             // to the appropriate targets or media.
@@ -1467,7 +1580,7 @@ pub(crate) enum TargetUid {
 
 #[derive(Debug)]
 pub(crate) struct TargetsElement {
-    pub(crate) target_type_value: u64,
+    pub(crate) target_type_value: Option<u64>,
     pub(crate) target_type: Option<Box<str>>,
     pub(crate) uids: Vec<TargetUid>,
     pub(crate) all_tracks: bool,
@@ -1541,8 +1654,11 @@ impl EbmlElement<MkvSchema> for TargetsElement {
             }
         }
 
-        // Populate missing or empty mandatory elements with defaults.
-        let target_type_value = target_type_value.unwrap_or(50);
+        // Note: unlike other mandatory elements with a schema-defined default, `target_type_value`
+        // is intentionally left as `None` when absent from the bitstream so that callers can
+        // distinguish "no `TargetTypeValue` written" (a completely untargeted tag, per real-world
+        // encoder convention) from an explicit `<TargetTypeValue>50</TargetTypeValue>`. See
+        // `crate::tags::resolve_target`.
 
         Ok(Self {
             target_type_value,
@@ -1796,7 +1912,9 @@ impl ChaptersElement {
 
 #[derive(Debug)]
 pub(crate) struct EditionEntryElement {
-    pub(crate) uid: NonZeroU64,
+    /// The edition UID. Mandatory per the specification, but optional here: some muxers
+    /// (notably ffmpeg) omit it. Without a UID, no per-target tags can refer to the edition.
+    pub(crate) uid: Option<NonZeroU64>,
     pub(crate) is_hidden: bool,
     pub(crate) is_default: bool,
     #[allow(dead_code)]
@@ -1819,7 +1937,7 @@ impl EbmlElement<MkvSchema> for EditionEntryElement {
         while let Some(header) = it.next_header()? {
             match header.element_type() {
                 MkvElement::EditionUid => {
-                    // Mandatory element. Must not be 0.
+                    // Non-mandatory element in practice. Must not be 0 if present.
                     let val = NonZeroU64::new(it.read_u64_no_default()?)
                         .ok_or(EbmlError::ElementError("mkv: invalid (0) edition uid"))?;
 
@@ -1848,7 +1966,7 @@ impl EbmlElement<MkvSchema> for EditionEntryElement {
         }
 
         Ok(Self {
-            uid: uid.ok_or(EbmlError::ElementError("mkv: missing edition uid"))?,
+            uid,
             is_hidden,
             is_default,
             is_ordered,
@@ -1860,16 +1978,19 @@ impl EbmlElement<MkvSchema> for EditionEntryElement {
 
 impl EditionEntryElement {
     pub(crate) fn get_target_uids(&self, target_tags: &mut TargetTagsMap) {
-        // Append edition UID.
-        target_tags.insert(TargetUid::Edition(self.uid.get()), Default::default());
+        // Append edition UID, if the edition has one.
+        if let Some(uid) = self.uid {
+            target_tags.insert(TargetUid::Edition(uid.get()), Default::default());
+        }
         // Append chapter UIDs.
         self.chapters.iter().for_each(|chapter| chapter.get_target_uids(target_tags));
     }
 
     pub(crate) fn into_chapter_group(self, target_tags: &mut TargetTagsMap) -> ChapterGroup {
         // Take the vector of tags associated with this edition, if any.
-        let mut tags = target_tags
-            .remove(&TargetUid::Edition(self.uid.get()))
+        let mut tags = self
+            .uid
+            .and_then(|uid| target_tags.remove(&TargetUid::Edition(uid.get())))
             .unwrap_or_else(|| Vec::with_capacity(self.display.len()));
 
         // Edition title tags.
@@ -2179,5 +2300,79 @@ impl EbmlElement<MkvSchema> for ChapterDisplayElement {
             lang_bcp47,
             country,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use symphonia_core::io::{MediaSourceStream, MediaSourceStreamOptions};
+
+    use super::*;
+
+    fn el(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut data = id.to_vec();
+        data.push(0x80 | body.len() as u8);
+        data.extend_from_slice(body);
+        data
+    }
+
+    fn uint(id: &[u8], val: u8) -> Vec<u8> {
+        el(id, &[val])
+    }
+
+    /// A CueTrackPositions: CueTrack, CueClusterPosition.
+    fn positions(track: u8, cluster_pos: u8) -> Vec<u8> {
+        el(&[0xb7], &[uint(&[0xf7], track), uint(&[0xf1], cluster_pos)].concat())
+    }
+
+    fn cue_point(time: u8, positions: &[Vec<u8>]) -> Vec<u8> {
+        el(&[0xbb], &[uint(&[0xb3], time), positions.concat()].concat())
+    }
+
+    fn read_cues(points: &[Vec<u8>]) -> Result<CuesElement> {
+        // Cues is a child of Segment, whose size is a 1-byte vint (the body is short).
+        let cues = el(&[0x1c, 0x53, 0xbb, 0x6b], &points.concat());
+        let data = el(&[0x18, 0x53, 0x80, 0x67], &cues);
+        let len = data.len() as u64;
+        let mss = MediaSourceStream::new(
+            Box::new(Cursor::new(data)),
+            MediaSourceStreamOptions::default(),
+        );
+        let mut it = MkvEbmlIterator::new(mss, MkvSchema, Some(len));
+        assert!(it.next_header()?.is_some());
+        it.push_element()?;
+        assert!(it.next_header()?.is_some());
+        it.read_master_element::<CuesElement>()
+    }
+
+    #[test]
+    fn cue_point_keeps_the_positions_of_all_tracks() {
+        let cues =
+            read_cues(&[cue_point(5, &[positions(1, 10), positions(2, 20)])]).expect("valid cues");
+
+        assert_eq!(cues.points.len(), 1);
+        let got: Vec<_> =
+            cues.points[0].positions.iter().map(|p| (p.track.get(), p.cluster_pos)).collect();
+        assert_eq!(got, [(1, 10), (2, 20)]);
+    }
+
+    #[test]
+    fn cue_point_without_positions_is_an_error() {
+        assert!(read_cues(&[cue_point(5, &[])]).is_err());
+    }
+
+    #[test]
+    fn cue_points_are_sorted_by_time() {
+        let cues = read_cues(&[
+            cue_point(9, &[positions(1, 3)]),
+            cue_point(2, &[positions(1, 1)]),
+            cue_point(5, &[positions(1, 2)]),
+        ])
+        .expect("valid cues");
+
+        let got: Vec<_> = cues.points.iter().map(|p| p.time.get()).collect();
+        assert_eq!(got, [2, 5, 9]);
     }
 }

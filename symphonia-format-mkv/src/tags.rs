@@ -9,7 +9,10 @@ use std::{ops::Deref, rc::Rc, sync::Arc};
 
 use symphonia_core::meta::{RawTag, RawTagSubField, RawValue, StandardTag};
 
-use crate::{segment::SimpleTagElement, sub_fields::*};
+use crate::{
+    segment::{SimpleTagElement, TargetUid, TargetsElement},
+    sub_fields::*,
+};
 
 #[derive(Clone, Debug)]
 /// Target type information.
@@ -27,6 +30,43 @@ pub struct TagContext {
     pub is_video: bool,
     /// The current target for the tag, if a target is specified.
     pub target: Option<Target>,
+}
+
+/// Resolve the effective target for a `Tag` element's `Targets` child.
+///
+/// A `Targets` element that specifies neither an explicit `TargetTypeValue` nor any UID is
+/// treated as completely untargeted (`None`) rather than defaulting to the Matroska schema's
+/// nominal ALBUM/MOVIE (level 50). This matches how real-world encoders such as ffmpeg use an
+/// empty `Targets` element to mean "applies to the whole file", not "applies to the album".
+///
+/// When a `Targets` element has UID(s) but no explicit `TargetTypeValue`, the level is inferred
+/// from the kind of UID present: track UIDs imply level 30 (TRACK), everything else falls back
+/// to the schema default of level 50.
+pub fn resolve_target(targets: Option<&TargetsElement>) -> Option<Target> {
+    let targets = targets?;
+
+    if targets.uids.is_empty() && targets.target_type_value.is_none() {
+        return None;
+    }
+
+    let has_track_uid = targets.uids.iter().any(|uid| matches!(uid, TargetUid::Track(_)));
+
+    let has_chapter_uid = targets.uids.iter().any(|uid| matches!(uid, TargetUid::Chapter(_)));
+
+    let value =
+        targets.target_type_value.unwrap_or(if has_track_uid || has_chapter_uid { 30 } else { 50 });
+
+    let mut name = targets.target_type.clone().map(Rc::new);
+
+    // A chapter is the (level 30) common part of a movie or episode, or, as described by the
+    // Matroska tag specification, the container of a track of an audio record that is
+    // identified by a `TagChapterUID`. Name an unnamed chapter target so that it is not
+    // resolved to the audio default (TRACK), and its tags map as chapter tags.
+    if name.is_none() && targets.target_type_value.is_none() && has_chapter_uid {
+        name = Some(Rc::new("CHAPTER".into()));
+    }
+
+    Some(Target { value, name })
 }
 
 pub fn make_raw_tags(tag: SimpleTagElement, ctx: &TagContext, out: &mut Vec<RawTag>) {
@@ -65,7 +105,7 @@ fn get_target_path(ctx: &TagContext) -> String {
         // The tag is associated with a target, generate a raw tag key with the target incorporated
         // into it.
         if let Some(target_name) = &target.name {
-            // A target type name is explictly provided.
+            // A target type name is explicitly provided.
             format!("{target_name}@")
         }
         else if let Some(target_name) = default_target_name(target.value, ctx.is_video) {
@@ -132,7 +172,24 @@ pub fn map_std_tag(raw: &RawTag, lower_ctx: &TagContext) -> Option<StandardTag> 
 
         let (target_name, tag) = raw_key.split_once('@').unwrap_or(("", raw_key));
 
+        // A tag with no target at all (i.e., a completely untargeted `SimpleTag`, or one whose
+        // `Targets` element specifies neither a `TargetTypeValue` nor a UID) is assumed to
+        // describe the file's primary content: the sole track for audio, or the sole chapter for
+        // video. This matches how tools such as ffmpeg write (and expect to read back) generic
+        // tags like `TITLE` and `PART_NUMBER` for simple, single-track files, rather than the
+        // Matroska spec's nominal ALBUM/MOVIE (level 50) default.
+        let target_name_or_track = if target_name.is_empty() {
+            default_target_name(30, lower_ctx.is_video).unwrap_or(target_name)
+        }
+        else {
+            target_name
+        };
+
         let value = value.clone();
+
+        // Tag names are defined to be upper case, but tools that write non-standard (Vorbis
+        // comment style) names do not always follow this convention.
+        let tag_uc = tag.to_ascii_uppercase();
 
         // Attempt the match against the full raw tag key (target & tag name).
         let std = match raw_key {
@@ -179,7 +236,7 @@ pub fn map_std_tag(raw: &RawTag, lower_ctx: &TagContext) -> Option<StandardTag> 
             // Official target type names for video: SHOT
 
             // Attempt to match only against the tag name.
-            _ => match tag {
+            _ => match tag_uc.as_str() {
                 // Entities
                 "ARTIST" => StandardTag::Artist(value),
                 "LEAD_PERFORMER" => StandardTag::Performer(value),
@@ -232,6 +289,10 @@ pub fn map_std_tag(raw: &RawTag, lower_ctx: &TagContext) -> Option<StandardTag> 
                 "DATE_RELEASE" => StandardTag::ReleaseDate(value), // Unofficial.
                 "DATE_RELEASED" => StandardTag::ReleaseDate(value),
                 "DATE_RECORDED" => StandardTag::RecordingDate(value),
+                // Not a Matroska-defined tag name, but how ffmpeg (and most other taggers)
+                // write the generic "date" tag, mirroring the Vorbis comment `DATE` field.
+                "DATE" => StandardTag::RecordingDate(value),
+                "ORIGINALDATE" | "ORIGINAL_DATE" => StandardTag::OriginalReleaseDate(value),
                 "DATE_ENCODED" => StandardTag::EncodingDate(value),
                 "DATE_TAGGED" => StandardTag::TaggingDate(value),
                 "DATE_DIGITIZED" => StandardTag::DigitizedDate(value),
@@ -259,6 +320,29 @@ pub fn map_std_tag(raw: &RawTag, lower_ctx: &TagContext) -> Option<StandardTag> 
 
                 // Identifiers
                 "ISRC" => StandardTag::IdentIsrc(value),
+
+                // MusicBrainz identifiers. Not Matroska-defined tag names, but how MusicBrainz
+                // Picard (and other taggers) write them, mirroring the Vorbis comment fields.
+                "MUSICBRAINZ_TRACKID" => StandardTag::MusicBrainzTrackId(value),
+                "MUSICBRAINZ_RELEASETRACKID" => StandardTag::MusicBrainzReleaseTrackId(value),
+                "MUSICBRAINZ_RECORDINGID" => StandardTag::MusicBrainzRecordingId(value),
+                "MUSICBRAINZ_ALBUMID" => StandardTag::MusicBrainzAlbumId(value),
+                "MUSICBRAINZ_ARTISTID" => StandardTag::MusicBrainzArtistId(value),
+                "MUSICBRAINZ_ALBUMARTISTID" => StandardTag::MusicBrainzAlbumArtistId(value),
+                "MUSICBRAINZ_RELEASEGROUPID" => StandardTag::MusicBrainzReleaseGroupId(value),
+                "MUSICBRAINZ_ORIGINALALBUMID" => StandardTag::MusicBrainzOriginalAlbumId(value),
+                "MUSICBRAINZ_ORIGINALARTISTID" => StandardTag::MusicBrainzOriginalArtistId(value),
+                "MUSICBRAINZ_WORKID" => StandardTag::MusicBrainzWorkId(value),
+                "MUSICBRAINZ_DISCID" => StandardTag::MusicBrainzDiscId(value),
+
+                // ReplayGain. The Matroska-defined `REPLAYGAIN_GAIN` and `REPLAYGAIN_PEAK` tag
+                // names are mapped above, where the target (TRACK or ALBUM) is known. These are
+                // the (more common) fully-qualified names, mirroring the Vorbis comment fields.
+                "REPLAYGAIN_TRACK_GAIN" => StandardTag::ReplayGainTrackGain(value),
+                "REPLAYGAIN_TRACK_PEAK" => StandardTag::ReplayGainTrackPeak(value),
+                "REPLAYGAIN_ALBUM_GAIN" => StandardTag::ReplayGainAlbumGain(value),
+                "REPLAYGAIN_ALBUM_PEAK" => StandardTag::ReplayGainAlbumPeak(value),
+                "REPLAYGAIN_REFERENCE_LOUDNESS" => StandardTag::ReplayGainReferenceLoudness(value),
                 "ISBN" => StandardTag::IdentIsbn(value),
                 "BARCODE" => StandardTag::IdentBarcode(value),
                 "CATALOG_NUMBER" => StandardTag::IdentCatalogNumber(value),
@@ -283,22 +367,28 @@ pub fn map_std_tag(raw: &RawTag, lower_ctx: &TagContext) -> Option<StandardTag> 
 
                 // Organizational
                 "TOTAL_PARTS" => map_total_parts(&value, lower_ctx)?,
-                "PART_NUMBER" => map_part_number(&value, target_name)?,
+                "PART_NUMBER" => map_part_number(&value, target_name_or_track)?,
 
                 // Titles
-                "TITLE" => map_title(value, target_name, Variant::Normal)?,
-                "SUBTITLE" => map_subtitle(value, target_name)?,
+                "TITLE" => map_title(value, target_name_or_track, Variant::Normal)?,
+                "SUBTITLE" => map_subtitle(value, target_name_or_track)?,
+                // ffmpeg's Matroska muxer writes a literal `ALBUM`/`ALBUM_ARTIST` `TagName`
+                // (mirroring Vorbis comment field names) rather than the spec-defined `TITLE`
+                // tag at the ALBUM (level 50) target. Recognize this common, non-standard
+                // convention for compatibility with such files.
+                "ALBUM" => StandardTag::Album(value),
+                "ALBUM_ARTIST" => StandardTag::AlbumArtist(value),
 
                 // Original
                 "ORIGINAL/ARTIST" => StandardTag::OriginalArtist(value),
                 "ORIGINAL/LYRICIST" => StandardTag::OriginalLyricist(value),
-                "ORIGINAL/TITLE" => map_title(value, target_name, Variant::Original)?,
+                "ORIGINAL/TITLE" => map_title(value, target_name_or_track, Variant::Original)?,
                 "ORIGINAL/WRITTEN_BY" => StandardTag::OriginalWriter(value),
 
                 // Sort order
                 "ARTIST/SORT_WITH" => StandardTag::SortArtist(value),
                 "COMPOSER/SORT_WITH" => StandardTag::SortComposer(value),
-                "TITLE/SORT_WITH" => map_title(value, target_name, Variant::SortOrder)?,
+                "TITLE/SORT_WITH" => map_title(value, target_name_or_track, Variant::SortOrder)?,
 
                 // Unknown tag.
                 _ => return None,
@@ -307,14 +397,24 @@ pub fn map_std_tag(raw: &RawTag, lower_ctx: &TagContext) -> Option<StandardTag> 
 
         Some(std)
     }
-    // else if let RawValue::Binary(_value) = &raw.value {
-    //     // Binary tags.
-    //     match raw.key.as_str() {
-    //         // TODO: Parse MCDI into CD-TOC string.
-    //         // "MCDI" => None,
-    //         _ => None,
-    //     }
-    // }
+    else if let RawValue::Binary(value) = &raw.value {
+        // Binary tags.
+        let tag = raw.key.rsplit_once('@').map_or(raw.key.as_str(), |(_, tag)| tag);
+
+        match tag {
+            // `MCDI` is a binary dump of the CD-DA table of contents (Matroska tag registry, same
+            // semantics as the ID3v2 `MCDI` frame). Like the ID3v2 reader, the standard tag is
+            // the uppercase hexadecimal encoding of the binary TOC.
+            "MCDI" if !value.is_empty() => {
+                let mut hex = String::with_capacity(value.len() * 2);
+                for byte in value.iter() {
+                    hex.push_str(&format!("{byte:02X}"));
+                }
+                Some(StandardTag::CdToc(Arc::new(hex)))
+            }
+            _ => None,
+        }
+    }
     else {
         // Unexpected type.
         None
@@ -417,7 +517,8 @@ fn map_part_number(value: &Arc<String>, target: &str) -> Option<StandardTag> {
         "PART" | "SESSION" => StandardTag::DiscNumber(number),
         "TRACK" | "SONG" => StandardTag::TrackNumber(number),
         // "CHAPTER" => None,
-        // "SUBTRACK" => None,
+        // A subtrack is the part of a track that an index point of a CD delimits.
+        "SUBTRACK" => StandardTag::CdTrackIndex(u8::try_from(number).ok()?),
         "MOVEMENT" => StandardTag::MovementNumber(number),
         // "SCENE" => None,
         // "SHOT" => None,
@@ -605,4 +706,150 @@ fn parse_tmdb(value: &Arc<String>) -> Option<StandardTag> {
 
 fn parse_number(value: &Arc<String>) -> Option<u64> {
     value.parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::segment::TargetsElement;
+
+    fn empty_targets() -> TargetsElement {
+        TargetsElement {
+            target_type_value: None,
+            target_type: None,
+            uids: Vec::new(),
+            all_tracks: false,
+            all_editions: false,
+            all_chapters: false,
+            all_attachments: false,
+        }
+    }
+
+    #[test]
+    fn resolve_target_none_for_no_targets_element() {
+        assert!(resolve_target(None).is_none());
+    }
+
+    #[test]
+    fn resolve_target_none_for_fully_empty_targets() {
+        // ffmpeg writes an empty `<Targets></Targets>` for generic, file-wide tags. This must not
+        // be treated as an explicit ALBUM (level 50) target.
+        let targets = empty_targets();
+        assert!(resolve_target(Some(&targets)).is_none());
+    }
+
+    #[test]
+    fn resolve_target_explicit_value_is_preserved() {
+        let mut targets = empty_targets();
+        targets.target_type_value = Some(50);
+        let target = resolve_target(Some(&targets)).expect("target");
+        assert_eq!(target.value, 50);
+    }
+
+    #[test]
+    fn resolve_target_infers_track_level_from_track_uid() {
+        let mut targets = empty_targets();
+        targets.uids.push(TargetUid::Track(42));
+        let target = resolve_target(Some(&targets)).expect("target");
+        assert_eq!(target.value, 30);
+    }
+
+    fn raw_string(key: &str, value: &str) -> RawTag {
+        RawTag::new(key, value)
+    }
+
+    #[test]
+    fn untargeted_title_maps_to_track_title() {
+        // Reproduces ffmpeg's ffmpeg-generated Matroska/WebM files: an untargeted `TITLE` tag (no
+        // `Targets` element at all) on a single-track audio file must be treated as the track's
+        // own title, not dropped or treated as an album title.
+        let ctx = TagContext { is_video: false, target: None };
+        let raw = raw_string("TITLE", "Opus in MKA");
+        assert_eq!(
+            map_std_tag(&raw, &ctx),
+            Some(StandardTag::TrackTitle(Arc::new("Opus in MKA".into())))
+        );
+    }
+
+    #[test]
+    fn untargeted_part_number_maps_to_track_number() {
+        // ffmpeg writes the "track" tag as `PART_NUMBER` under a completely empty `Targets`
+        // element rather than an explicit TRACK (level 30) target.
+        let ctx = TagContext { is_video: false, target: None };
+        let raw = raw_string("PART_NUMBER", "6");
+        assert_eq!(map_std_tag(&raw, &ctx), Some(StandardTag::TrackNumber(6)));
+    }
+
+    #[test]
+    fn explicit_album_title_still_maps_to_album() {
+        let ctx = TagContext {
+            is_video: false,
+            target: Some(Target { value: 50, name: Some(Rc::new("ALBUM".to_string().into())) }),
+        };
+        let raw = raw_string("ALBUM@TITLE", "My Album");
+        assert_eq!(map_std_tag(&raw, &ctx), Some(StandardTag::Album(Arc::new("My Album".into()))));
+    }
+
+    #[test]
+    fn ffmpeg_literal_album_tag_name_maps_to_album() {
+        // ffmpeg writes a literal `ALBUM` `TagName` (Vorbis-comment style) under a completely
+        // empty `Targets` element, rather than a `TITLE` tag at the ALBUM (level 50) target.
+        let ctx = TagContext { is_video: false, target: None };
+        let raw = raw_string("ALBUM", "Opus");
+        assert_eq!(map_std_tag(&raw, &ctx), Some(StandardTag::Album(Arc::new("Opus".into()))));
+    }
+
+    #[test]
+    fn explicit_track_title_maps_to_track_title() {
+        let ctx = TagContext {
+            is_video: false,
+            target: Some(Target { value: 30, name: Some(Rc::new("TRACK".to_string().into())) }),
+        };
+        let raw = raw_string("TRACK@TITLE", "My Track");
+        assert_eq!(
+            map_std_tag(&raw, &ctx),
+            Some(StandardTag::TrackTitle(Arc::new("My Track".into())))
+        );
+    }
+
+    #[test]
+    fn unnamed_chapter_target_maps_title_to_chapter_title() {
+        let mut targets = empty_targets();
+        targets.uids.push(TargetUid::Chapter(7));
+        let target = resolve_target(Some(&targets)).expect("target");
+        assert_eq!(target.value, 30);
+
+        // The key path generated for the tag names the target, even for audio-only media.
+        let ctx = TagContext { is_video: false, target: Some(target) };
+        assert_eq!(get_target_path(&ctx), "CHAPTER@");
+
+        let raw = raw_string("CHAPTER@TITLE", "Intro");
+        assert_eq!(
+            map_std_tag(&raw, &ctx),
+            Some(StandardTag::ChapterTitle(Arc::new("Intro".into())))
+        );
+    }
+
+    #[test]
+    fn subtrack_part_number_maps_to_cd_track_index() {
+        let ctx = TagContext { is_video: false, target: None };
+        let raw = raw_string("SUBTRACK@PART_NUMBER", "2");
+        assert_eq!(map_std_tag(&raw, &ctx), Some(StandardTag::CdTrackIndex(2)));
+        // Out of range of a CD index.
+        assert_eq!(map_std_tag(&raw_string("SUBTRACK@PART_NUMBER", "300"), &ctx), None);
+    }
+
+    #[test]
+    fn mcdi_binary_tag_maps_to_cd_toc() {
+        let ctx = TagContext { is_video: false, target: None };
+        let toc: &[u8] = &[0x00, 0x14, 0x01, 0x02, 0xab, 0xcd];
+        let raw = RawTag::new("MCDI", toc);
+        assert_eq!(
+            map_std_tag(&raw, &ctx),
+            Some(StandardTag::CdToc(Arc::new("00140102ABCD".into())))
+        );
+        let targeted = RawTag::new("ALBUM@MCDI", toc);
+        assert!(matches!(map_std_tag(&targeted, &ctx), Some(StandardTag::CdToc(_))));
+        assert_eq!(map_std_tag(&RawTag::new("MCDI", &[][..]), &ctx), None);
+    }
 }
