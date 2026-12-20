@@ -451,7 +451,7 @@ fn verdict(res: &TestResult) -> Option<&'static str> {
 }
 
 fn main() {
-    pretty_env_logger::init();
+    env_logger::init();
 
     let matches = clap::Command::new("Symphonia Check")
         .version("1.0")

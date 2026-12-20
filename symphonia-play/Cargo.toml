@@ -22,7 +22,7 @@ default = ["exp-subtitle-codecs", "exp-video-codecs"]
 clap = { workspace = true }
 lazy_static = { workspace = true }
 log = { workspace = true, features = ["release_max_level_info"] }
-pretty_env_logger = { workspace = true }
+env_logger = { workspace = true }
 symphonia = { version = "0.6.1", path = "../symphonia", features = ["all"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

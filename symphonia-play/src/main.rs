@@ -43,7 +43,7 @@ enum SeekPosition {
 }
 
 fn main() {
-    pretty_env_logger::init();
+    env_logger::init();
 
     let args = clap::Command::new("Symphonia Play")
         .version("1.0")

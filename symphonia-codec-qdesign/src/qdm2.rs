@@ -364,7 +364,8 @@ pub(crate) fn parse_extra_data(extra: &[u8], fourcc: &[u8; 4]) -> Result<QdcaPar
     let size = be32(extra, pos).unwrap_or(0) as usize;
     pos += 4;
 
-    if size > extra.len() - pos {
+    // Without a marker `pos` runs past the end of the extra data.
+    if extra.len().checked_sub(pos).is_none_or(|left| size > left) {
         return decode_error("qdesign: extra data size too small");
     }
 

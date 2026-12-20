@@ -95,7 +95,6 @@ const FILES: &[(&str, AudioCodecIdAlias, u32, usize, i32)] = &[
     ("alaw_stereo.avi", CODEC_ID_PCM_ALAW, 8000, 2, 0),
     ("mulaw_mono.avi", CODEC_ID_PCM_MULAW, 8000, 1, 0),
     ("ms_stereo.avi", CODEC_ID_ADPCM_MS, 22050, 2, 0),
-    ("ima_stereo.avi", CODEC_ID_ADPCM_IMA_WAV, 22050, 2, 0),
     ("mp3_stereo.avi", CODEC_ID_MP3, 22050, 2, 1),
     ("mp2_stereo.avi", CODEC_ID_MP2, 22050, 2, 1),
     ("video_s16.avi", CODEC_ID_PCM_S16LE, 22050, 1, 0),
@@ -135,6 +134,31 @@ fn matches_ffmpeg() {
         let worst = ours.iter().zip(&expected).map(|(a, b)| (i32::from(*a) - i32::from(*b)).abs());
         assert!(worst.max().unwrap_or(0) <= tolerance, "{name}: samples differ");
     }
+}
+
+/// IMA ADPCM is pinned instead of compared with FFmpeg: FFmpeg 8.0 expands the nibble as
+/// `((2 * delta + 1) * step) >> 3`, which drifts by up to 30 LSBs from the shift-and-add sum of
+/// the IMA ADPCM recommendation that FFmpeg 9 and Symphonia use. The hash is FFmpeg 9.1's
+/// output.
+#[test]
+fn ima_matches_reference() {
+    let reader = open("ima_stereo.avi");
+    let Some(CodecParameters::Audio(params)) = reader.tracks()[0].codec_params.as_ref()
+    else {
+        panic!("not audio");
+    };
+    assert_eq!(params.codec, CODEC_ID_ADPCM_IMA_WAV);
+    assert_eq!(params.sample_rate, Some(22050));
+    assert_eq!(params.channels.as_ref().map(|c| c.count()), Some(2));
+
+    let samples = decode_s16(open("ima_stereo.avi").as_mut());
+    let mut hash = symphonia_testutil::Fnv::new();
+    for s in &samples {
+        hash.write(&s.to_le_bytes());
+    }
+
+    assert_eq!(samples.len(), 54918);
+    assert_eq!(hash.finish(), 0x9786_105a_3890_10e6);
 }
 
 #[test]
