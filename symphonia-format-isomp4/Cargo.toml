@@ -12,11 +12,16 @@ repository.workspace = true
 rust-version.workspace = true
 version.workspace = true
 
+[features]
+default = []
+# ilst serializer + moov rewrite (used by `symphonia-tagging`).
+writer = ["symphonia-metadata/write"]
+
 [dependencies]
 log = { workspace = true }
-symphonia-core = { version = "0.6.1", path = "../symphonia-core" }
-symphonia-common = { version = "0.6.1", path = "../symphonia-common" }
-symphonia-metadata = { version = "0.6.1", path = "../symphonia-metadata", default-features = false }
+symphonia-core = { workspace = true }
+symphonia-common = { workspace = true }
+symphonia-metadata = { workspace = true, features = ["riff-id3"] }
 
 [lints]
 workspace = true

@@ -5,7 +5,6 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-use crate::atoms::limits::*;
 use crate::atoms::{Atom, AtomHeader, AtomIterator, ReadAtom, Result, decode_error};
 
 #[derive(Debug)]
@@ -26,6 +25,24 @@ pub struct StscAtom {
 }
 
 impl StscAtom {
+    /// Gets the greatest common divisor of the number of samples of every chunk, given the total
+    /// number of samples. 0 if there are no chunks.
+    pub fn chunk_sample_count_gcd(&self, total_samples: u32) -> u32 {
+        let mut g = 0;
+
+        for (i, e) in self.entries.iter().enumerate() {
+            g = crate::atoms::stts::gcd(g, e.samples_per_chunk);
+
+            // The last entry may end with a shorter chunk.
+            if i + 1 == self.entries.len() && e.samples_per_chunk > 0 {
+                let rest = total_samples.saturating_sub(e.first_sample) % e.samples_per_chunk;
+                g = crate::atoms::stts::gcd(g, rest);
+            }
+        }
+
+        g
+    }
+
     /// Finds the `StscEntry` for the sample indicated by `sample_num`. Note, `sample_num` is indexed
     /// relative to the `StscAtom`. Complexity is O(log2 N).
     pub fn find_entry_for_sample(&self, sample_num: u32) -> Option<&StscEntry> {
@@ -53,34 +70,52 @@ impl StscAtom {
     }
 }
 
+impl StscAtom {
+    /// Group every `group` samples into one sample. Returns `false`, and leaves the table
+    /// unchanged, if the chunks are not made of whole groups.
+    pub fn regroup(&mut self, group: u32) -> bool {
+        if group == 0
+            || self
+                .entries
+                .iter()
+                .any(|e| e.samples_per_chunk % group != 0 || e.first_sample % group != 0)
+        {
+            return false;
+        }
+
+        for entry in &mut self.entries {
+            entry.samples_per_chunk /= group;
+            entry.first_sample /= group;
+        }
+
+        true
+    }
+}
+
 impl Atom for StscAtom {
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
         let (_, _) = it.read_extended_header()?;
 
-        let entry_count = it.read_u32()?;
-
-        // Limit the maximum initial capacity to prevent malicious files from using all the
-        // available memory.
-        let mut entries = Vec::with_capacity(MAX_TABLE_INITIAL_CAPACITY.min(entry_count as usize));
-
-        for _ in 0..entry_count {
+        let mut entries = it.read_table(|it| {
             let first_chunk_raw = it.read_u32()?;
 
             if first_chunk_raw == 0 {
                 return decode_error("isomp4 (stsc): first_chunk must be >= 1");
             }
 
-            entries.push(StscEntry {
+            Ok(StscEntry {
                 first_chunk: first_chunk_raw - 1,
                 first_sample: 0,
                 samples_per_chunk: it.read_u32()?,
                 sample_desc_index: it.read_u32()?,
-            });
-        }
+            })
+        })?;
+
+        let entry_count = entries.len();
 
         // Post-process entries to check for errors and calculate the file sample.
         if entry_count > 0 {
-            for i in 0..entry_count as usize - 1 {
+            for i in 0..entry_count - 1 {
                 // Validate that first_chunk is monotonic across all entries.
                 if entries[i + 1].first_chunk < entries[i].first_chunk {
                     return decode_error("isomp4 (stsc): entry first chunk not monotonic");
@@ -104,7 +139,7 @@ impl Atom for StscAtom {
             }
 
             // Validate that samples per chunk is > 0. Could the entry be ignored?
-            if entries[entry_count as usize - 1].samples_per_chunk == 0 {
+            if entries[entry_count - 1].samples_per_chunk == 0 {
                 return decode_error("isomp4 (stsc): entry has 0 samples per chunk");
             }
         }

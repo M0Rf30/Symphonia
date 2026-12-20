@@ -9,21 +9,22 @@ use std::sync::Arc;
 
 use symphonia_core::errors::Error;
 use symphonia_core::io::{BufReader, ReadBytes};
+use symphonia_core::meta::RawValue;
 use symphonia_core::meta::well_known::METADATA_ID_ISOMP4;
 use symphonia_core::meta::{
     ContentAdvisory, MetadataBuilder, MetadataInfo, MetadataRevision, RawTag, StandardTag,
     StandardVisualKey, Tag,
 };
-use symphonia_core::meta::{RawValue, Visual};
 use symphonia_core::util::{bits, text};
-use symphonia_metadata::utils::images::try_get_image_info;
+use symphonia_metadata::utils::images::{try_get_image_info, visual_from_image_data};
 use symphonia_metadata::utils::{id3v1, itunes};
 
+use crate::atoms::qt_meta::{KeysAtom, mdta_std_tags};
 use crate::atoms::{Atom, AtomHeader, AtomIterator, AtomType, ReadAtom, Result, decode_error};
 
 use log::{debug, warn};
 
-const ISOMP4_METADATA_INFO: MetadataInfo = MetadataInfo {
+pub(crate) const ISOMP4_METADATA_INFO: MetadataInfo = MetadataInfo {
     metadata: METADATA_ID_ISOMP4,
     short_name: "isomp4",
     long_name: "ISO Base Media File Format",
@@ -254,6 +255,38 @@ fn parse_tag_value(data_type: DataType, data: &[u8]) -> Option<RawValue> {
         _ => None,
     }
 }
+/// Gapless playback information derived from an iTunes `iTunSMPB` freeform tag.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GaplessInfo {
+    /// The number of encoder delay (priming) frames.
+    pub delay: u32,
+    /// The number of encoder padding (remainder) frames.
+    pub padding: u32,
+}
+
+/// Parse an iTunes `iTunSMPB` freeform tag value.
+///
+/// The value is a string of whitespace-separated hexadecimal fields:
+/// `<reserved> <encoder delay> <encoder padding> <original sample count> ...`.
+fn parse_itunsmpb(value: &str) -> Option<GaplessInfo> {
+    let mut fields = value.split_whitespace();
+
+    // Skip the reserved first field.
+    fields.next()?;
+
+    let delay = u32::from_str_radix(fields.next()?, 16).ok()?;
+    let padding = u32::from_str_radix(fields.next()?, 16).ok()?;
+
+    Some(GaplessInfo { delay, padding })
+}
+
+fn try_parse_itunsmpb(value: &RawValue) -> Option<GaplessInfo> {
+    match value {
+        RawValue::String(s) => parse_itunsmpb(s),
+        RawValue::Binary(b) => parse_itunsmpb(&String::from_utf8_lossy(b)),
+        _ => None,
+    }
+}
 
 /// Reads and parses a `MetaTagAtom` from the provided iterator and adds it to the `MetadataBuilder`
 /// if there are no errors.
@@ -351,14 +384,16 @@ fn add_visual_tag<R: ReadAtom>(
     for value in tag.values {
         let image_info = try_get_image_info(&value.data);
 
-        builder.add_visual(Visual {
-            media_type: image_info.as_ref().map(|info| info.media_type.clone()),
-            dimensions: image_info.as_ref().map(|info| info.dimensions),
-            color_mode: image_info.as_ref().map(|info| info.color_mode),
-            usage: Some(StandardVisualKey::FrontCover),
-            tags: Default::default(),
-            data: value.data,
-        });
+        // The covr atom has no per-image usage field (only an image format data type), so the
+        // front cover is the deliberate default.
+        builder.add_visual(visual_from_image_data(
+            value.data,
+            image_info,
+            None,
+            None,
+            Some(StandardVisualKey::FrontCover),
+            Vec::new(),
+        ));
     }
 
     Ok(())
@@ -534,15 +569,25 @@ fn add_rating_tag<R: ReadAtom>(
 fn add_freeform_tag<R: ReadAtom>(
     iter: &mut AtomIterator<R>,
     builder: &mut MetadataBuilder,
+    gapless: &mut Option<GaplessInfo>,
 ) -> Result<()> {
     let tag = iter.read_atom::<MetaTagAtom>()?;
+    let full_name = tag.full_name();
+
+    let is_itunsmpb = full_name.eq_ignore_ascii_case("com.apple.iTunes:iTunSMPB");
 
     // A user-defined tag should only have 1 value.
     for value_atom in tag.values.iter() {
         // Parse the value atom data into a raw value, if possible.
         if let Some(value) = parse_tag_value(value_atom.data_type, &value_atom.data) {
+            if is_itunsmpb {
+                if let Some(info) = try_parse_itunsmpb(&value) {
+                    *gapless = Some(info);
+                }
+            }
+
             // Try to map iTunes freeform tags to standard tag keys.
-            let _ = itunes::parse_itunes_tag(tag.full_name(), value, builder);
+            let _ = itunes::parse_itunes_tag(full_name.clone(), value, builder);
         }
         else {
             warn!("unsupported data type {:?} for freeform tag", value_atom.data_type);
@@ -736,11 +781,70 @@ macro_rules! map_std_uint {
 pub struct IlstAtom {
     /// Metadata revision.
     pub metadata: MetadataRevision,
+    /// Gapless playback information from an iTunes `iTunSMPB` freeform tag, if present.
+    pub gapless: Option<GaplessInfo>,
+    /// Items that are not part of the well-known iTunes set. These are either items of a
+    /// QuickTime metadata item keys (`keys`) list, where the item type is an index into the list,
+    /// or unknown items. See [`IlstAtom::add_unmapped_tags`].
+    unmapped: Vec<MetaTagAtom>,
+}
+
+impl IlstAtom {
+    /// Add the items that are not part of the well-known iTunes set to the metadata.
+    ///
+    /// If `keys` is provided, an item whose type is a valid (1-based) index of the list is a
+    /// QuickTime keyed metadata item. All other items are opaque, and are not tags.
+    pub fn add_unmapped_tags(&mut self, keys: Option<&KeysAtom>) {
+        for item in std::mem::take(&mut self.unmapped) {
+            let AtomType::Other(fourcc) = item.atom_type
+            else {
+                continue;
+            };
+
+            let Some(key) = keys
+                .and_then(|keys| {
+                    let index = usize::try_from(u32::from_be_bytes(fourcc)).ok()?.checked_sub(1)?;
+                    keys.keys.get(index)
+                })
+                .cloned()
+            else {
+                continue;
+            };
+
+            for value_atom in item.values.iter() {
+                let Some(value) = parse_tag_value(value_atom.data_type, &value_atom.data)
+                else {
+                    warn!("unsupported data type {:?} for unmapped tag", value_atom.data_type);
+                    continue;
+                };
+
+                let std = match &value {
+                    RawValue::String(text) => {
+                        let [first, second] = mdta_std_tags(&key, text);
+                        // Tags yielding two standard tags are added as two tags.
+                        if let Some(second) = second {
+                            self.metadata.media.tags.push(Tag::new_std(
+                                RawTag::new(key.clone(), value.clone()),
+                                second,
+                            ));
+                        }
+                        first
+                    }
+                    _ => None,
+                };
+                let tag = Tag::new_from_parts(key.clone(), value, std);
+
+                self.metadata.media.tags.push(tag);
+            }
+        }
+    }
 }
 
 impl Atom for IlstAtom {
     fn read<R: ReadAtom>(it: &mut AtomIterator<R>, _header: &AtomHeader) -> Result<Self> {
         let mut mb = MetadataBuilder::new(ISOMP4_METADATA_INFO);
+        let mut gapless = None;
+        let mut unmapped = Vec::new();
 
         while let Some(header) = it.next_header()? {
             // Ignore standard atoms, check if other is a metadata atom.
@@ -921,14 +1025,17 @@ impl Atom for IlstAtom {
                     add_generic_tag(it, &mut mb, map_std_str!(StandardTag::UrlArtist))?
                 }
                 AtomType::WorkTag => add_generic_tag(it, &mut mb, map_std_str!(StandardTag::Work))?,
+                // The `\u{a9}wrt` atom is the iTunes composer atom (mapped the same way by ffmpeg,
+                // mutagen, and TagLib), while `\u{a9}com` is rarely used.
                 AtomType::WriterTag => {
-                    add_generic_tag(it, &mut mb, map_std_str!(StandardTag::Writer))?
+                    add_generic_tag(it, &mut mb, map_std_str!(StandardTag::Composer))?
                 }
                 // Free-form tag atom.
-                AtomType::FreeFormTag => add_freeform_tag(it, &mut mb)?,
+                AtomType::FreeFormTag => add_freeform_tag(it, &mut mb, &mut gapless)?,
                 // Completely unknown tag atom.
                 AtomType::Other(atom_type) => {
-                    debug!("unknown metadata sub-atom {atom_type:x?}");
+                    debug!("unmapped metadata sub-atom {atom_type:x?}");
+                    unmapped.push(it.read_atom::<MetaTagAtom>()?);
                 }
                 // Known tag atom, but has no standard tag or special handling.
                 _ => {
@@ -937,12 +1044,12 @@ impl Atom for IlstAtom {
             }
         }
 
-        Ok(IlstAtom { metadata: mb.build() })
+        Ok(IlstAtom { metadata: mb.build(), gapless, unmapped })
     }
 }
 
 /// Get a raw tag key for a given metadata atom type.
-fn get_raw_tag_key(atom_type: AtomType) -> &'static str {
+pub(crate) fn get_raw_tag_key(atom_type: AtomType) -> &'static str {
     match atom_type {
         // Freeform tag.
         AtomType::FreeFormTag => "----",
@@ -985,6 +1092,9 @@ fn get_raw_tag_key(atom_type: AtomType) -> &'static str {
         AtomType::LongDescriptionTag => "ldes",
         AtomType::LyricsTag => "\u{a9}lyr",
         AtomType::MediaTypeTag => "stik",
+        AtomType::MovementCountTag => "\u{a9}mvc",
+        AtomType::MovementIndexTag => "\u{a9}mvi",
+        AtomType::MovementTag => "\u{a9}mvn",
         AtomType::NarratorTag => "\u{a9}nrt",
         AtomType::OriginalArtistTag => "\u{a9}ope",
         AtomType::OwnerTag => "ownr",
@@ -996,7 +1106,9 @@ fn get_raw_tag_key(atom_type: AtomType) -> &'static str {
         AtomType::PurchaseDateTag => "purd",
         AtomType::RatingTag => "rate",
         AtomType::RecordingCopyrightTag => "\u{a9}phg",
+        AtomType::ShowMovementTag => "shwm",
         AtomType::SoloistTag => "\u{a9}sol",
+        AtomType::SortShowNameTag => "sosn",
         AtomType::SortAlbumArtistTag => "soaa",
         AtomType::SortAlbumTag => "soal",
         AtomType::SortArtistTag => "soar",
@@ -1016,5 +1128,90 @@ fn get_raw_tag_key(atom_type: AtomType) -> &'static str {
         AtomType::WriterTag => "\u{a9}wrt",
         AtomType::XidTag => "xid ",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod itunsmpb_tests {
+    use super::{parse_itunsmpb, try_parse_itunsmpb};
+    use symphonia_core::meta::RawValue;
+
+    #[test]
+    fn parses_typical_itunsmpb_value() {
+        let value = " 00000000 00000840 000001CA 00000000003F31F6 00000000 00000000 \
+                      00000000 00000000 00000000 00000000 00000000 00000000";
+
+        let info = parse_itunsmpb(value).expect("should parse");
+
+        assert_eq!(info.delay, 0x840);
+        assert_eq!(info.padding, 0x1CA);
+    }
+
+    #[test]
+    fn parses_from_raw_string_value() {
+        let value = RawValue::from(" 00000000 00000400 00000100 0000000000000000");
+        let info = try_parse_itunsmpb(&value).expect("should parse");
+        assert_eq!(info.delay, 0x400);
+        assert_eq!(info.padding, 0x100);
+    }
+
+    #[test]
+    fn parses_from_raw_binary_value() {
+        let text = " 00000000 00000400 00000100 0000000000000000";
+        let value = RawValue::from(text.as_bytes());
+        let info = try_parse_itunsmpb(&value).expect("should parse");
+        assert_eq!(info.delay, 0x400);
+        assert_eq!(info.padding, 0x100);
+    }
+
+    #[test]
+    fn rejects_malformed_value() {
+        assert!(parse_itunsmpb("").is_none());
+        assert!(parse_itunsmpb("not hex data here").is_none());
+        assert!(parse_itunsmpb(" 00000000").is_none());
+    }
+}
+
+#[cfg(test)]
+mod writer_tests {
+    use std::io::Cursor;
+
+    use symphonia_core::io::MediaSourceStream;
+    use symphonia_core::meta::StandardTag;
+
+    use super::IlstAtom;
+    use crate::atoms::AtomIterator;
+
+    fn atom(fourcc: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut buf = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        buf.extend_from_slice(fourcc);
+        buf.extend_from_slice(body);
+        buf
+    }
+
+    #[test]
+    fn wrt_atom_is_the_composer() {
+        // A `data` atom: version 0 + flags 1 (UTF-8), locale 0, then the text.
+        let mut data = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        data.extend_from_slice(b"J. S. Bach");
+
+        let ilst = atom(b"ilst", &atom(b"\xa9wrt", &atom(b"data", &data)));
+
+        let len = ilst.len() as u64;
+        let mss = MediaSourceStream::new(Box::new(Cursor::new(ilst)), Default::default());
+        let mut it = AtomIterator::new(mss, Some(len));
+
+        assert!(it.next_header().ok().flatten().is_some(), "ilst header should be read");
+        let ilst = match it.read_atom::<IlstAtom>() {
+            Ok(ilst) => ilst,
+            Err(_) => panic!("ilst should parse"),
+        };
+
+        let composer = ilst.metadata.media.tags.iter().find_map(|tag| match tag.std.as_ref() {
+            Some(StandardTag::Composer(name)) => Some(name.to_string()),
+            _ => None,
+        });
+
+        assert_eq!(composer.as_deref(), Some("J. S. Bach"));
     }
 }
