@@ -6,6 +6,8 @@ The currently supported reference decoders include:
 
 * `ffmpeg`
 * `flac`
+* `libopus` (`ffmpeg` with its libopus decoder and float output; FFmpeg's native Opus decoder is
+  not bit-exact with libopus)
 * `mpg123` (when provided by `libmad` aka. `mpg321`)
 * `oggdec`
 
@@ -58,4 +60,4 @@ Symphonia is provided under the MPL v2.0 license. Please refer to the LICENSE fi
 
 ## Contributing
 
-Symphonia is a free and open-source project that welcomes contributions! To get started, please read our [Contribution Guidelines](https://github.com/pdeljanov/Symphonia/blob/main/CONTRIBUTING.md).
+Symphonia is a free and open-source project that welcomes contributions! To get started, please read our [Contribution Guidelines](https://github.com/M0Rf30/Symphonia/blob/rmpd-next/CONTRIBUTING.md).
