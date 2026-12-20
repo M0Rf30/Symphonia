@@ -7,10 +7,14 @@
 
 //! Common metadata utilities.
 
+#[cfg(any(feature = "ape", feature = "id3v2"))]
+pub mod ape;
 pub mod id3v1;
 pub mod id3v2;
 pub mod images;
 pub mod itunes;
 
 pub(crate) mod base64;
+#[cfg(feature = "id3v2")]
+pub(crate) mod inflate;
 pub(crate) mod std_tag;

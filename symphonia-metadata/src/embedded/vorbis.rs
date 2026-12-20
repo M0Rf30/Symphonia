@@ -25,8 +25,11 @@ use symphonia_core::util::text;
 
 use crate::embedded::flac;
 use crate::utils::base64;
-use crate::utils::images::try_get_image_info;
+use crate::utils::images::{try_get_image_info, visual_from_image_data};
 use crate::utils::std_tag::*;
+
+#[cfg(feature = "write")]
+pub mod write;
 
 pub const VORBIS_COMMENT_METADATA_INFO: MetadataInfo = MetadataInfo {
     metadata: METADATA_ID_VORBIS_COMMENT,
@@ -57,8 +60,10 @@ lazy_static! {
         m.insert("arranger"                     , parse_arranger);
         m.insert("artist"                       , parse_artist);
         m.insert("artistsort"                   , parse_sort_artist);
-        // TODO: Is Author a synonym for Writer?
-        m.insert("author"                       , parse_writer);
+        m.insert("asin"                         , parse_ident_asin);
+        // AUTHOR is not a synonym for WRITER (the writer of a musical work); it is the author of
+        // spoken-word content, as the MP4 `©aut` atom and QuickTime `author` key it is mapped like.
+        m.insert("author"                       , parse_author);
         m.insert("barcode"                      , parse_ident_barcode);
         m.insert("bpm"                          , parse_bpm);
         m.insert("catalog #"                    , parse_ident_catalog_number);
@@ -69,6 +74,7 @@ lazy_static! {
         m.insert("comment"                      , parse_comment);
         m.insert("compilation"                  , parse_compilation);
         m.insert("composer"                     , parse_composer);
+        m.insert("composersort"                 , parse_sort_composer);
         m.insert("conductor"                    , parse_conductor);
         m.insert("copyright"                    , parse_copyright);
         m.insert("ctdbdiscconfidence"           , parse_cuetoolsdb_disc_confidence);
@@ -88,6 +94,7 @@ lazy_static! {
         m.insert("encoded-by"                   , parse_encoded_by);
         m.insert("encodedby"                    , parse_encoded_by);
         m.insert("encoder settings"             , parse_encoder_settings);
+        m.insert("encodersettings"              , parse_encoder_settings);
         m.insert("encoder"                      , parse_encoder);
         m.insert("encoding"                     , parse_encoder_settings);
         m.insert("engineer"                     , parse_engineer);
@@ -95,6 +102,7 @@ lazy_static! {
         m.insert("genre"                        , parse_genre);
         m.insert("grouping"                     , parse_grouping);
         m.insert("isrc"                         , parse_ident_isrc);
+        m.insert("key"                          , parse_initial_key);
         m.insert("language"                     , parse_language);
         m.insert("label"                        , parse_label);
         m.insert("labelno"                      , parse_ident_catalog_number);
@@ -104,6 +112,9 @@ lazy_static! {
         m.insert("media"                        , parse_media_format);
         m.insert("mixer"                        , parse_mix_engineer);
         m.insert("mood"                         , parse_mood);
+        m.insert("movement"                     , parse_movement_number);
+        m.insert("movementname"                 , parse_movement_name);
+        m.insert("movementtotal"                , parse_movement_total);
         m.insert("musicbrainz_albumartistid"    , parse_musicbrainz_album_artist_id);
         m.insert("musicbrainz_albumid"          , parse_musicbrainz_album_id);
         m.insert("musicbrainz_artistid"         , parse_musicbrainz_artist_id);
@@ -124,9 +135,10 @@ lazy_static! {
         m.insert("performer"                    , parse_performer);
         m.insert("producer"                     , parse_producer);
         m.insert("productnumber"                , parse_ident_pn);
-        // TODO: Is Publisher a synonym for Label?
+        // PUBLISHER is taken as the record label, as ID3v2 TPUB (publisher) is by MusicBrainz
+        // Picard, which writes "Record Label" to Vorbis LABEL and ID3v2 TPUB.
         m.insert("publisher"                    , parse_label);
-        m.insert("rating"                       , parse_rating);
+        m.insert("rating"                       , parse_vorbis_rating);
         m.insert("releasecountry"               , parse_release_country);
         m.insert("releasestatus"                , parse_musicbrainz_release_status);
         m.insert("releasetype"                  , parse_musicbrainz_release_type);
@@ -180,14 +192,14 @@ fn parse_base64_cover_art(b64: &str) -> Result<ParsedComment> {
         return decode_error("meta (vorbis): could not detect cover art image format");
     };
 
-    Ok(ParsedComment::Visual(Visual {
-        media_type: Some(image_info.media_type),
-        dimensions: Some(image_info.dimensions),
-        color_mode: Some(image_info.color_mode),
-        usage: None,
-        tags: vec![],
+    Ok(ParsedComment::Visual(visual_from_image_data(
         data,
-    }))
+        Some(image_info),
+        None,
+        None,
+        None,
+        vec![],
+    )))
 }
 
 /// Parse a chapter timestamp in the HH:MM:SS.SSS format.
@@ -327,6 +339,29 @@ enum ParsedComment {
     ChapterInfo(ChapterInfo),
 }
 
+/// Parse a Vorbis comment rating: an integer on a 0 - 100 scale, or (as written by Quod Libet and
+/// Picard with a fractional scale) a decimal value from 0.0 to 1.0, to PPM.
+fn parse_vorbis_rating(v: Arc<String>) -> StandardTagPair {
+    let v = v.trim();
+
+    let rating = if v.contains('.') {
+        match v.parse::<f64>() {
+            Ok(num) if (0.0..=1.0).contains(&num) => {
+                Some(StandardTag::Rating((num * 1_000_000.0).round() as u32))
+            }
+            _ => None,
+        }
+    }
+    else {
+        match v.parse::<u32>() {
+            Ok(num) if num <= 100 => Some(StandardTag::Rating(num * 10000)),
+            _ => None,
+        }
+    };
+
+    [rating, None]
+}
+
 /// Parse the given Vorbis Comment string into a `Tag`.
 fn parse_vorbis_comment(buf: &[u8]) -> Result<ParsedComment> {
     // Vorbis Comments are stored as <Key>=<Value> pairs where <Key> is a reduced ASCII-only
@@ -388,8 +423,8 @@ pub fn read_vorbis_comment<B: ReadBytes>(
         // Read the comment string length in bytes.
         let comment_length = reader.read_u32()?;
 
-        // Read the comment string.
-        // TODO: Apply a limit.
+        // Read the comment string. The read allocates incrementally and fails at the end of the
+        // stream, so the allocation is bounded by the data actually present.
         let comment_data = reader.read_boxed_slice_exact(comment_length as usize)?;
 
         // Parse the Vorbis comment and handle the parsed output.
@@ -397,7 +432,14 @@ pub fn read_vorbis_comment<B: ReadBytes>(
             Ok(parsed) => match parsed {
                 ParsedComment::Tag(raw) => {
                     // Comment was a tag.
-                    builder.add_mapped_tags(raw, &VORBIS_COMMENT_MAP);
+                    // A `RATING:<email>` key is a rating of a specific user.
+                    if raw.key.len() > 7 && raw.key.as_bytes()[..7].eq_ignore_ascii_case(b"rating:")
+                    {
+                        builder.add_mapped_tags_with_parser(raw, parse_vorbis_rating);
+                    }
+                    else {
+                        builder.add_mapped_tags(raw, &VORBIS_COMMENT_MAP);
+                    }
                 }
                 ParsedComment::Visual(visual) => {
                     // Comment was a picture.

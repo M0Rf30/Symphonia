@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::str;
 
 use symphonia_core::errors::{Result, decode_error};
-use symphonia_core::io::{BufReader, FiniteStream, ReadBytes};
+use symphonia_core::io::{BufReader, ReadBytes};
 use symphonia_core::meta::RawTagSubField;
 use symphonia_core::meta::{Chapter, RawValue, Tag, Visual};
 
@@ -20,7 +20,8 @@ use log::warn;
 use smallvec::SmallVec;
 
 use crate::id3v2::sub_fields::*;
-use crate::id3v2::unsync::{decode_unsynchronisation, read_syncsafe_leq32};
+use crate::id3v2::unsync::{decode_synchsafe, decode_unsynchronisation, read_syncsafe_leq32};
+use crate::utils::inflate::zlib_decompress;
 use crate::utils::std_tag::*;
 
 mod readers;
@@ -124,7 +125,7 @@ use readers::*;
 // x   TXX    TXXX                                 User defined text information frame
 // x   UFI    UFID                                 Unique file identifier
 // x          USER          TermsOfUse             Terms of use
-// x   ULT    USLT          Lyrics                 Unsychronized lyric/text transcription
+// x   ULT    USLT          Lyrics                 Unsynchronized lyric/text transcription
 // x   WCM    WCOM          UrlPurchase            Commercial information
 // x   WCP    WCOP          UrlCopyright           Copyright/Legal information
 // x   WAF    WOAF          UrlOfficial            Official audio file webpage
@@ -218,7 +219,7 @@ pub fn min_frame_size(major_version: u8) -> u64 {
 }
 
 lazy_static! {
-    static ref LEGACY_FRAME_MAP: HashMap<&'static [u8; 3], &'static [u8; 4]> = {
+    pub(super) static ref LEGACY_FRAME_MAP: HashMap<&'static [u8; 3], &'static [u8; 4]> = {
         let mut m = HashMap::new();
         m.insert(b"BUF", b"RBUF");
         m.insert(b"CNT", b"PCNT");
@@ -299,7 +300,7 @@ lazy_static! {
             let mut m: FrameReaderMap = HashMap::new();
             m.insert(b"AENC", (read_aenc_frame as FrameReader, None));
             m.insert(b"APIC", (read_apic_frame, None));
-            m.insert(b"ASPI", (read_raw_frame, None)); // TODO: SeekIndex side-data?
+            m.insert(b"ASPI", (read_raw_frame, None)); // Binary, intentionally not parsed.
             m.insert(b"ATXT", (read_atxt_frame, None));
             m.insert(b"CHAP", (read_chap_frame, None));
             m.insert(b"COMM", (read_comm_frame, None));
@@ -307,35 +308,35 @@ lazy_static! {
             m.insert(b"CRM_", (read_crm_frame, None)); // Pseudo-frame to support ID3v2.2 frame.
             m.insert(b"CTOC", (read_ctoc_frame, None));
             m.insert(b"ENCR", (read_encr_frame, None));
-            m.insert(b"EQU2", (read_raw_frame, None));
+            m.insert(b"EQU2", (read_equ2_frame, None));
             m.insert(b"EQUA", (read_raw_frame, None));
-            m.insert(b"ETCO", (read_raw_frame, None));
+            m.insert(b"ETCO", (read_etco_frame, None));
             m.insert(b"GEOB", (read_geob_frame, None));
             m.insert(b"GRID", (read_grid_frame, None));
             m.insert(b"IPLS", (read_tipl_frame, None));
-            m.insert(b"LINK", (skip_frame, None));
+            m.insert(b"LINK", (read_raw_frame, None));
             m.insert(b"MCDI", (read_mcdi_frame, None));
-            m.insert(b"MLLT", (read_raw_frame, None)); // TODO: SeekIndex side-data?
+            m.insert(b"MLLT", (read_raw_frame, None)); // Binary, intentionally not parsed.
             m.insert(b"OWNE", (read_owne_frame, None));
             m.insert(b"PCNT", (read_pcnt_frame, None));
             m.insert(b"POPM", (read_popm_frame, None));
             m.insert(b"POSS", (read_poss_frame, None));
             m.insert(b"PRIV", (read_priv_frame, None));
             m.insert(b"RBUF", (read_raw_frame, None));
-            m.insert(b"RVA2", (read_raw_frame, None));
+            m.insert(b"RVA2", (read_rva2_frame, None));
             m.insert(b"RVAD", (read_raw_frame, None));
             m.insert(b"RVRB", (read_raw_frame, None));
             m.insert(b"SEEK", (skip_frame, None));
             m.insert(b"SIGN", (read_sign_frame, None));
-            m.insert(b"SYLT", (read_raw_frame, None));
-            m.insert(b"SYTC", (read_raw_frame, None));
+            m.insert(b"SYLT", (read_sylt_frame, None));
+            m.insert(b"SYTC", (read_sytc_frame, None));
             m.insert(b"TALB", (read_text_frame, Some(parse_album)));
             m.insert(b"TBPM", (read_text_frame, Some(parse_bpm)));
             m.insert(b"TCMP", (read_text_frame, Some(parse_compilation)));
             m.insert(b"TCOM", (read_text_frame, Some(parse_composer)));
             m.insert(b"TCON", (read_text_frame, Some(parse_id3v2_genre)));
             m.insert(b"TCOP", (read_text_frame, Some(parse_copyright)));
-            m.insert(b"TDAT", (read_text_frame, Some(parse_recording_date)));
+            m.insert(b"TDAT", (read_text_frame, None)); // DDMM, combined with TYER by the tag reader.
             m.insert(b"TDEN", (read_text_frame, Some(parse_encoding_date)));
             m.insert(b"TDLY", (read_text_frame, None));
             m.insert(b"TDOR", (read_text_frame, Some(parse_original_release_date)));
@@ -353,7 +354,7 @@ lazy_static! {
             m.insert(b"TKEY", (read_text_frame, Some(parse_initial_key)));
             m.insert(b"TLAN", (read_text_frame, Some(parse_language)));
             m.insert(b"TLEN", (read_text_frame, None));
-            m.insert(b"TMCL", (read_text_frame, None));
+            m.insert(b"TMCL", (read_tmcl_frame, None));
             m.insert(b"TMED", (read_text_frame, Some(parse_media_format)));
             m.insert(b"TMOO", (read_text_frame, Some(parse_mood)));
             m.insert(b"TOAL", (read_text_frame, Some(parse_original_album)));
@@ -370,7 +371,7 @@ lazy_static! {
             m.insert(b"TPRO", (read_text_frame, Some(parse_production_copyright)));
             m.insert(b"TPUB", (read_text_frame, Some(parse_label)));
             m.insert(b"TRCK", (read_text_frame, Some(parse_track_number)));
-            m.insert(b"TRDA", (read_text_frame, Some(parse_recording_date))); // TODO: Dates
+            m.insert(b"TRDA", (read_text_frame, None)); // Free-form recording dates.
             m.insert(b"TRSN", (read_text_frame, Some(parse_internet_radio_name)));
             m.insert(b"TRSO", (read_text_frame, Some(parse_internet_radio_owner)));
             m.insert(b"TSIZ", (read_text_frame, None));
@@ -411,7 +412,7 @@ lazy_static! {
 }
 
 /// Validates that a frame id only contains uppercase letters (A-Z), and digits (0-9).
-fn validate_frame_id(id: &[u8]) -> bool {
+pub(super) fn validate_frame_id(id: &[u8]) -> bool {
     // Only frame IDs with 3 or 4 characters are valid.
     if id.len() != 4 && id.len() != 3 {
         return false;
@@ -425,6 +426,24 @@ fn validate_frame_id(id: &[u8]) -> bool {
 /// Assumes the bytes are valid ASCII characters. Panics otherwise.
 fn from_ascii(id: &[u8]) -> &str {
     std::str::from_utf8(id).expect("ascii only")
+}
+
+/// The maximum number of bytes a single compressed frame body may decompress to.
+const MAX_DECOMPRESSED_FRAME_SIZE: usize = 32 * 1024 * 1024;
+
+/// Decompress the zlib-compressed body of a frame.
+///
+/// `indicated_size` is the decompressed size declared by the frame, if any. It is untrusted, but
+/// the decompressed body is not permitted to exceed it, and is always bounded by
+/// `MAX_DECOMPRESSED_FRAME_SIZE` regardless.
+fn inflate_frame_body(data: &[u8], indicated_size: Option<u32>) -> Option<Vec<u8>> {
+    let max_len = match indicated_size {
+        Some(size) => (size as usize).min(MAX_DECOMPRESSED_FRAME_SIZE),
+        None => MAX_DECOMPRESSED_FRAME_SIZE,
+    };
+
+    // An empty frame body is not allowed.
+    zlib_decompress(data, max_len).filter(|buf| !buf.is_empty())
 }
 
 /// Get the default frame reader for unknown frames.
@@ -446,24 +465,93 @@ fn find_legacy_frame_reader(id: [u8; 3]) -> (FrameReader, Option<RawTagParser>) 
     }
 }
 
-/// Read an ID3v2.2 frame.
-pub fn read_id3v2p2_frame<B: ReadBytes>(reader: &mut B, depth: u8) -> Result<FrameResult> {
-    let id = reader.read_triple_bytes()?;
+/// Gets the bytes of a frame stream that have not been read yet, without consuming them.
+fn peek_remaining<'a>(reader: &mut BufReader<'a>) -> &'a [u8] {
+    let rest = reader.read_buf_bytes_available_ref();
+    *reader = BufReader::new(rest);
+    rest
+}
 
-    // Check if the frame id contains valid characters. If it does not, then assume the rest of the
-    // tag is padding. As per the specification, padding should be all 0s, but there are some tags
-    // which don't obey the specification.
-    if !validate_frame_id(&id) {
+/// Returns `true` if `rest`, the bytes of a tag that follow a frame, are consistent with the frame
+/// having ended correctly: the end of the tag, a frame header, or padding.
+fn is_frame_boundary(rest: &[u8], major_version: u8) -> bool {
+    let id_len = if major_version == 2 { 3 } else { 4 };
+
+    // The end of the tag, or too few bytes remain for another frame.
+    rest.len() < min_frame_size(major_version) as usize
+        || validate_frame_id(&rest[..id_len])
+        || rest.iter().all(|&b| b == 0)
+}
+
+/// Skip over a frame body of `size` bytes if, and only if, the size is plausible: it does not
+/// overrun the tag, and is followed by another frame, padding, or the end of the tag. Returns
+/// `true` if the body was skipped.
+fn try_skip_frame(reader: &mut BufReader<'_>, major_version: u8, size: u64) -> bool {
+    let rest = peek_remaining(reader);
+
+    match usize::try_from(size) {
+        Ok(size) if size <= rest.len() && is_frame_boundary(&rest[size..], major_version) => {
+            reader.ignore_bytes(size as u64).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Skip a frame that has a malformed header (e.g., unused flag bits are set) but a plausible size,
+/// so that the frames following it can still be read. If the size is not plausible, the structure
+/// of the tag has been lost and an error is returned.
+fn skip_malformed_frame(
+    reader: &mut BufReader<'_>,
+    major_version: u8,
+    id: &[u8],
+    size: u64,
+    reason: &str,
+) -> Result<FrameResult> {
+    if try_skip_frame(reader, major_version, size) {
+        warn!("'{}' was skipped because {reason}", from_ascii(id));
+        Ok(FrameResult::Skipped)
+    }
+    else {
+        decode_error("id3v2: the frame header is malformed and the frame cannot be skipped")
+    }
+}
+
+/// Handle a frame ID that is not valid, and not all 0s. The frame is skipped if it appears to be
+/// a frame with a plausible size, otherwise it is assumed to be non-conforming padding.
+fn recover_from_invalid_frame_id(
+    reader: &mut BufReader<'_>,
+    major_version: u8,
+    id: &[u8],
+    size: u64,
+) -> FrameResult {
+    if try_skip_frame(reader, major_version, size) {
+        warn!("a frame with the invalid id {id:02x?} was skipped");
+        FrameResult::Skipped
+    }
+    else {
         // As per the specification, padding should be all 0s, but there are some tags which don't
         // obey the specification.
-        if id != [0, 0, 0] {
-            warn!("padding bytes not zero");
-        }
+        warn!("padding bytes not zero");
+        FrameResult::Padding
+    }
+}
 
+/// Read an ID3v2.2 frame.
+pub fn read_id3v2p2_frame(reader: &mut BufReader<'_>, depth: u8) -> Result<FrameResult> {
+    let id = reader.read_triple_bytes()?;
+
+    // As per the specification, padding is all 0s.
+    if id == [0, 0, 0] {
         return Ok(FrameResult::Padding);
     }
 
     let size = u64::from(reader.read_be_u24()?);
+
+    // Check if the frame id contains valid characters. If it does not, then either the frame is
+    // not valid, or the rest of the tag is padding.
+    if !validate_frame_id(&id) {
+        return Ok(recover_from_invalid_frame_id(reader, 2, &id, size));
+    }
 
     // Find a reader for the frame.
     let (read_frame, raw_tag_parser) = find_legacy_frame_reader(id);
@@ -474,14 +562,14 @@ pub fn read_id3v2p2_frame<B: ReadBytes>(reader: &mut B, depth: u8) -> Result<Fra
         return Ok(FrameResult::Skipped);
     }
 
-    // Read the frame body into a frame buffer.
-    let data = reader.read_boxed_slice_exact(size as usize)?;
+    // Read the frame body.
+    let data = reader.read_buf_bytes_ref(size as usize)?;
 
     // Prepare frame information for the frame reader.
     let info = FrameInfo::new(&id, 2, depth, raw_tag_parser);
 
     // An error while reading the frame from the frame buffer is not fatal.
-    match read_frame(BufReader::new(&data), &info) {
+    match read_frame(BufReader::new(data), &info) {
         Ok(result) => Ok(result),
         Err(err) => {
             // On error, skip the frame.
@@ -492,19 +580,11 @@ pub fn read_id3v2p2_frame<B: ReadBytes>(reader: &mut B, depth: u8) -> Result<Fra
 }
 
 /// Read an ID3v2.3 frame.
-pub fn read_id3v2p3_frame<B: ReadBytes>(reader: &mut B, depth: u8) -> Result<FrameResult> {
+pub fn read_id3v2p3_frame(reader: &mut BufReader<'_>, depth: u8) -> Result<FrameResult> {
     let id = reader.read_quad_bytes()?;
 
-    // Check if the frame id contains valid characters. If it does not, then assume the rest of the
-    // tag is padding. As per the specification, padding should be all 0s, but there are some tags
-    // which don't obey the specification.
-    if !validate_frame_id(&id) {
-        // As per the specification, padding should be all 0s, but there are some tags which don't
-        // obey the specification.
-        if id != [0, 0, 0, 0] {
-            warn!("padding bytes not zero");
-        }
-
+    // As per the specification, padding is all 0s.
+    if id == [0, 0, 0, 0] {
         return Ok(FrameResult::Padding);
     }
 
@@ -514,9 +594,22 @@ pub fn read_id3v2p3_frame<B: ReadBytes>(reader: &mut B, depth: u8) -> Result<Fra
     // Frame-specific flags.
     let flags = reader.read_be_u16()?;
 
-    // Unused flag bits must be cleared.
+    // Check if the frame id contains valid characters. If it does not, then either the frame is
+    // not valid, or the rest of the tag is padding.
+    if !validate_frame_id(&id) {
+        return Ok(recover_from_invalid_frame_id(reader, 3, &id, u64::from(size)));
+    }
+
+    // Unused flag bits must be cleared. A frame that does not obey this is skipped, if the frames
+    // that follow it can be found.
     if flags & 0x1f1f != 0x0 {
-        return decode_error("id3v2: unused flag bits are not cleared");
+        return skip_malformed_frame(
+            reader,
+            3,
+            &id,
+            u64::from(size),
+            "unused flag bits are not cleared",
+        );
     }
 
     // Frame-specific flags that are important for reading.
@@ -530,16 +623,22 @@ pub fn read_id3v2p3_frame<B: ReadBytes>(reader: &mut B, depth: u8) -> Result<Fra
         + if is_encrypted { 1 } else { 0 } // 1-byte encryption ID.
         + if is_grouped { 1 } else { 0 }; // 1-byte group ID.
 
-    // If the frame size is too small for the extended header, there is a fatal framing error.
+    // If the frame size is too small for the extended header, the frame is malformed.
     if size < flag_data_size {
-        return decode_error("id3v2: the frame is too small");
+        return skip_malformed_frame(
+            reader,
+            3,
+            &id,
+            u64::from(size),
+            "it is too small for its flags",
+        );
     }
 
     // The size of the frame's body.
     let data_size = size - flag_data_size;
 
     // If compression is enabled, read the decompressed size of the frame.
-    let _decompressed_size = if is_compressed { Some(reader.read_be_u32()?) } else { None };
+    let decompressed_size = if is_compressed { Some(reader.read_be_u32()?) } else { None };
 
     // If encryption is enabled, read the encryption ID. A sub-field indicating the frame is
     // encrypted, and its encryption ID will be added to the tag.
@@ -549,22 +648,34 @@ pub fn read_id3v2p3_frame<B: ReadBytes>(reader: &mut B, depth: u8) -> Result<Fra
     // group will be added to the tag.
     let group_id = if is_grouped { Some(reader.read_byte()?) } else { None };
 
-    // TODO: Implement zlib DEFLATE decompression.
-    if is_compressed {
-        reader.ignore_bytes(u64::from(data_size))?;
-
-        warn!("'{}' was skipped because compressed frames are not supported", from_ascii(&id));
-        return Ok(FrameResult::Skipped);
-    }
-
     // A zero-length frame body is not allowed, but can be skipped.
     if data_size == 0 {
         warn!("'{}' was skipped because it has a size of 0", from_ascii(&id));
         return Ok(FrameResult::Skipped);
     }
 
-    // Read the frame body into a frame buffer.
-    let data = reader.read_boxed_slice_exact(data_size as usize)?;
+    // Read the frame body.
+    let data = reader.read_buf_bytes_ref(data_size as usize)?;
+
+    // If the frame body has been compressed, decompress it. Compression is applied before
+    // encryption, so an encrypted frame body cannot be decompressed.
+    let decompressed;
+
+    let data = if is_compressed && !is_encrypted {
+        match inflate_frame_body(data, decompressed_size) {
+            Some(buf) => {
+                decompressed = buf;
+                &decompressed[..]
+            }
+            None => {
+                warn!("'{}' was skipped because it could not be decompressed", from_ascii(&id));
+                return Ok(FrameResult::Skipped);
+            }
+        }
+    }
+    else {
+        data
+    };
 
     // Find a reader for the frame. If the frame is encrypted, then the frame is provided as a
     // binary buffer.
@@ -575,7 +686,7 @@ pub fn read_id3v2p3_frame<B: ReadBytes>(reader: &mut B, depth: u8) -> Result<Fra
     let info = FrameInfo::new(&id, 3, depth, raw_tag_parser);
 
     // Read the frame from the frame buffer. An error here is not fatal.
-    match read_frame(BufReader::new(&data), &info) {
+    match read_frame(BufReader::new(data), &info) {
         Ok(mut result) => {
             // Add the sub-fields to the tag if the frame is grouped or encrypted.
             if is_grouped || is_encrypted {
@@ -591,34 +702,69 @@ pub fn read_id3v2p3_frame<B: ReadBytes>(reader: &mut B, depth: u8) -> Result<Fra
     }
 }
 
+/// Determine the size of an ID3v2.4 frame from its 4 size bytes.
+///
+/// The size should be a syncsafe integer, but a number of widely used writers store a plain
+/// big-endian integer instead. `after_header` are the bytes of the tag that follow the frame
+/// header. Like other readers, the size is interpreted as syncsafe unless that cannot be correct:
+///
+///  * If any size byte has its most significant bit set, the size cannot be syncsafe.
+///  * If the syncsafe size does not end at a frame, padding, or the end of the tag, but the plain
+///    size does, then the plain size is used.
+pub(super) fn id3v2p4_frame_size(raw: [u8; 4], after_header: &[u8]) -> u32 {
+    let plain = u32::from_be_bytes(raw);
+
+    if raw.iter().any(|b| b & 0x80 != 0) {
+        return plain;
+    }
+
+    let syncsafe = decode_synchsafe(&raw);
+
+    // The two interpretations are the same for sizes below 128.
+    if plain == syncsafe {
+        return syncsafe;
+    }
+
+    let ends_at_boundary = |size: u32| {
+        after_header.get(size as usize..).is_some_and(|rest| is_frame_boundary(rest, 4))
+    };
+
+    if !ends_at_boundary(syncsafe) && ends_at_boundary(plain) { plain } else { syncsafe }
+}
+
 /// Read an ID3v2.4 frame.
-pub fn read_id3v2p4_frame<B: ReadBytes + FiniteStream>(
-    reader: &mut B,
-    depth: u8,
-) -> Result<FrameResult> {
+pub fn read_id3v2p4_frame(reader: &mut BufReader<'_>, depth: u8) -> Result<FrameResult> {
     let id = reader.read_quad_bytes()?;
 
-    // Check if the frame id contains valid characters. If it does not, then assume the rest of the
-    // tag is padding.
-    if !validate_frame_id(&id) {
-        // As per the specification, padding should be all 0s, but there are some tags which don't
-        // obey the specification.
-        if id != [0, 0, 0, 0] {
-            warn!("padding bytes not zero");
-        }
-
+    // As per the specification, padding is all 0s.
+    if id == [0, 0, 0, 0] {
         return Ok(FrameResult::Padding);
     }
 
     // The size of the frame after encryption, compression, and unsynchronisation.
-    let size = read_syncsafe_leq32(reader, 28)?;
+    let size_bytes = reader.read_quad_bytes()?;
 
     // Frame-specific flags.
     let flags = reader.read_be_u16()?;
 
-    // Unused flag bits must be cleared.
+    let size = id3v2p4_frame_size(size_bytes, peek_remaining(reader));
+
+    // Check if the frame id contains valid characters. If it does not, then either the frame is
+    // not valid, or the rest of the tag is padding.
+    if !validate_frame_id(&id) {
+        return Ok(recover_from_invalid_frame_id(reader, 4, &id, u64::from(size)));
+    }
+
+    // Unused flag bits must be cleared. A frame that does not obey this is skipped, if the frames
+    // that follow it can be found.
     if flags & 0x8fb0 != 0x0 {
-        return decode_error("id3v2: unused flag bits are not cleared");
+        return skip_malformed_frame(
+            reader,
+            4,
+            &id,
+            u64::from(size),
+            "unused flag bits are not cleared",
+        );
     }
 
     // Frame-specific flags that are important for reading.
@@ -628,8 +774,10 @@ pub fn read_id3v2p4_frame<B: ReadBytes + FiniteStream>(
     let is_unsynchronised = flags & 0x2 != 0;
     let has_indicated_size = flags & 0x1 != 0;
 
+    // A compressed frame should have a data length indicator that gives the decompressed size.
+    // Do not rely on it being present, but warn if it is not.
     if is_compressed && !has_indicated_size {
-        return decode_error("id3v2: frame compressed without a data length indicator");
+        warn!("'{}' is compressed without a data length indicator", from_ascii(&id));
     }
 
     // When some flags are set, the frame header is extended with additional fields. Calculate the
@@ -638,9 +786,15 @@ pub fn read_id3v2p4_frame<B: ReadBytes + FiniteStream>(
         + if is_encrypted { 1 } else { 0 } // 1-byte encryption ID.
         + if has_indicated_size { 4 } else { 0 }; // 4-byte data length indicator.
 
-    // If the frame size is too small for the extended header, there is a fatal framing error.
+    // If the frame size is too small for the extended header, the frame is malformed.
     if size < flag_data_size {
-        return decode_error("id3v2: the frame is too small");
+        return skip_malformed_frame(
+            reader,
+            4,
+            &id,
+            u64::from(size),
+            "it is too small for its flags",
+        );
     }
 
     // The size of the frame's body.
@@ -661,16 +815,8 @@ pub fn read_id3v2p4_frame<B: ReadBytes + FiniteStream>(
     //
     // The indicated size will be added to all produced tags as a sub-field if the frame is
     // encrypted.
-    let _indicated_size =
+    let indicated_size =
         if has_indicated_size { Some(read_syncsafe_leq32(reader, 28)?) } else { None };
-
-    // TODO: Implement zlib DEFLATE decompression.
-    if is_compressed {
-        reader.ignore_bytes(u64::from(data_size))?;
-
-        warn!("'{}' was skipped because compressed frames are not supported", from_ascii(&id));
-        return Ok(FrameResult::Skipped);
-    }
 
     // A zero-length frame body is not allowed, but can be skipped.
     if data_size == 0 {
@@ -678,8 +824,8 @@ pub fn read_id3v2p4_frame<B: ReadBytes + FiniteStream>(
         return Ok(FrameResult::Skipped);
     }
 
-    // Read the frame body into a frame buffer.
-    let mut data = reader.read_boxed_slice_exact(data_size as usize)?;
+    // Read the frame body.
+    let data = reader.read_buf_bytes_ref(data_size as usize)?;
 
     // Find a reader for the frame. If the frame is encrypted, then the frame is provided as a
     // binary buffer.
@@ -689,18 +835,40 @@ pub fn read_id3v2p4_frame<B: ReadBytes + FiniteStream>(
     // Prepare frame information for the frame reader.
     let info = FrameInfo::new(&id, 4, depth, raw_tag_parser);
 
-    // Read the frame.
-    let result = if is_unsynchronised {
-        // The frame body has been unsynchronised. Decode the unsynchronised data back to it's
-        // unencoded form in-place before parsing.
-        let unsync_data = decode_unsynchronisation(&mut data);
+    // If the frame body has been unsynchronised, decode the unsynchronised data back to it's
+    // unencoded form before parsing.
+    let mut unsynchronised;
 
-        read_frame(BufReader::new(unsync_data), &info)
+    let body: &[u8] = if is_unsynchronised {
+        unsynchronised = data.to_vec();
+        decode_unsynchronisation(&mut unsynchronised)
     }
     else {
-        // The frame body has not been unsynchronised.
-        read_frame(BufReader::new(&data), &info)
+        data
     };
+
+    // If the frame body has been compressed, decompress it. Compression is applied before
+    // encryption, so an encrypted frame body cannot be decompressed.
+    let decompressed;
+
+    let body = if is_compressed && !is_encrypted {
+        match inflate_frame_body(body, indicated_size) {
+            Some(buf) => {
+                decompressed = buf;
+                &decompressed[..]
+            }
+            None => {
+                warn!("'{}' was skipped because it could not be decompressed", from_ascii(&id));
+                return Ok(FrameResult::Skipped);
+            }
+        }
+    }
+    else {
+        body
+    };
+
+    // Read the frame.
+    let result = read_frame(BufReader::new(body), &info);
 
     // An error while reading the frame from the frame buffer is not fatal.
     match result {

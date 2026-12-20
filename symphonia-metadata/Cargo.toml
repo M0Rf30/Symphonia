@@ -32,12 +32,15 @@ riff = [
     "riff-info",
 ]
 
+# Tag serializers (used by `symphonia-tagging`).
+write = []
+
 [dependencies]
 lazy_static = { workspace = true }
 log = { workspace = true }
 regex-lite = "0.1.6"
 smallvec = { workspace = true }
-symphonia-core = { version = "0.6.1", path = "../symphonia-core" }
+symphonia-core = { workspace = true }
 
 [lints]
 workspace = true

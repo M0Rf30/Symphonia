@@ -97,6 +97,7 @@ noop_parser!(parse_album, StandardTag::Album);
 noop_parser!(parse_album_artist, StandardTag::AlbumArtist);
 noop_parser!(parse_arranger, StandardTag::Arranger);
 noop_parser!(parse_artist, StandardTag::Artist);
+noop_parser!(parse_author, StandardTag::Author);
 
 pub fn parse_bpm(v: Arc<String>) -> StandardTagPair {
     [v.parse::<u64>().ok().map(StandardTag::Bpm), None]
@@ -268,7 +269,7 @@ pub fn parse_release_year(v: Arc<String>) -> StandardTagPair {
 
 noop_parser!(parse_remixer, StandardTag::Remixer);
 
-// Parser ReplayGain string into floating point dB values?
+// ReplayGain values keep their text; `StandardTag::replaygain_value` parses them.
 noop_parser!(parse_replaygain_album_gain, StandardTag::ReplayGainAlbumGain);
 noop_parser!(parse_replaygain_album_peak, StandardTag::ReplayGainAlbumPeak);
 noop_parser!(parse_replaygain_album_range, StandardTag::ReplayGainAlbumRange);
@@ -345,42 +346,97 @@ pub fn parse_itunes_content_advisory(v: Arc<String>) -> StandardTagPair {
     [content_advisory, None]
 }
 
-pub fn parse_id3v2_genre(v: Arc<String>) -> StandardTagPair {
-    use regex_lite::Regex;
-
+/// Resolve an ID3v2 genre reference to a genre name. A reference is either an ID3v1 genre number,
+/// "RX" (remix), or "CR" (cover).
+fn resolve_id3v2_genre_ref(reference: &str) -> Option<String> {
     use crate::utils::id3v1::get_genre_name;
 
-    // Regex that will match the following strings:
-    //
-    // "<NUMBER>"
-    // "<NAME>"
-    // "(<NUMBER>)"
-    // "(<NUMBER)<NAME>"
-    let re = Regex::new(r"^(?P<num0>[0-9]+)$|(?:\((?P<num1>[0-9]+)\))?(?P<name>.+)?$")
-        .expect("valid regex");
-
-    // The regex always matches (even an empty string).
-    let caps = re.captures(v.as_str()).expect("regex always matches");
-
-    let name = if let Some(name) = caps.name("name") {
-        // A user-defined genre name provided.
-        Some(name.as_str().to_owned())
+    match reference {
+        "RX" => Some("Remix".to_string()),
+        "CR" => Some("Cover".to_string()),
+        _ if !reference.is_empty() && reference.bytes().all(|b| b.is_ascii_digit()) => {
+            reference.parse::<u8>().ok().and_then(get_genre_name)
+        }
+        _ => None,
     }
-    else if let Some(num) = caps.name("num0").or_else(|| caps.name("num1")) {
-        // Only genre number provided. Parse to u8, then lookup the genre name.
-        num.as_str().parse::<u8>().ok().and_then(get_genre_name)
+}
+
+/// Parse the value of an ID3v2 genre (`TCON`) frame.
+///
+/// The following forms are understood:
+///
+///  * ID3v2.4: a genre name, or a bare reference (`"13"`, `"RX"`, `"CR"`). Multiple genres are
+///    separate values of the frame, and are the caller's responsibility to split.
+///  * ID3v2.3: any number of references in parentheses (`"(13)"`, `"(13)(17)"`, `"(RX)"`)
+///    optionally followed by a free-text refinement (`"(17)Rock"`). A literal `(` at the start
+///    of the refinement is escaped as `((`.
+///
+/// If the value contains a refinement, it is the genre. Otherwise, the (up to 2) referenced
+/// genres are yielded. A value that cannot be resolved is returned as-is.
+pub fn parse_id3v2_genre(v: Arc<String>) -> StandardTagPair {
+    let mut rest = v.as_str();
+    let mut refs: [Option<String>; 2] = [None, None];
+    let mut num_refs = 0;
+
+    // Consume leading parenthesised references.
+    while let Some(after_open) = rest.strip_prefix('(') {
+        // "((" is an escaped "(" that begins the refinement.
+        if after_open.starts_with('(') {
+            break;
+        }
+
+        let Some((reference, after_close)) = after_open.split_once(')')
+        else {
+            break;
+        };
+
+        let Some(name) = resolve_id3v2_genre_ref(reference)
+        else {
+            break;
+        };
+
+        if num_refs < refs.len() {
+            refs[num_refs] = Some(name);
+        }
+
+        num_refs += 1;
+        rest = after_close;
+    }
+
+    // Unescape a leading "((".
+    let text = rest.strip_prefix('(').filter(|r| r.starts_with('(')).unwrap_or(rest);
+
+    let genre = if num_refs == 0 {
+        // No parenthesised references. The value is either a name, or a bare reference.
+        resolve_id3v2_genre_ref(text)
+    }
+    else if text.is_empty() {
+        // Only references. Yielded below.
+        None
     }
     else {
-        // Empty string.
-        None
+        // A refinement.
+        Some(text.to_string())
     };
 
-    // Fallback to the original value for the genre if one could not be parsed.
-    let genre = name
-        .map(|name| StandardTag::Genre(Arc::new(name)))
-        .unwrap_or_else(|| StandardTag::Genre(v));
+    if let Some(genre) = genre {
+        return [Some(StandardTag::Genre(Arc::new(genre))), None];
+    }
 
-    [Some(genre), None]
+    if num_refs > 0 && text.is_empty() {
+        let [first, second] = refs;
+        return [
+            first.map(|name| StandardTag::Genre(Arc::new(name))),
+            second.map(|name| StandardTag::Genre(Arc::new(name))),
+        ];
+    }
+
+    // A plain genre name. Fallback to the original value if the text was altered by the above.
+    if num_refs == 0 && !text.is_empty() && text != v.as_str() {
+        return [Some(StandardTag::Genre(Arc::new(text.to_string()))), None];
+    }
+
+    [Some(StandardTag::Genre(v)), None]
 }
 
 fn parse_bool(v: Arc<String>) -> Option<bool> {
@@ -391,21 +447,22 @@ fn parse_bool(v: Arc<String>) -> Option<bool> {
     }
 }
 
-/// Parse a string in the format "NUM/TOTAL" or "NUM" into a pair of optional integers.
+/// Parse a string in the format "NUM/TOTAL", "NUM/", or "NUM" into a pair of optional integers.
+/// Whitespace around the numbers and the separator is ignored, and leading zeros are accepted.
 fn parse_m_of_n(v: Arc<String>) -> (Option<u64>, Option<u64>) {
-    use regex_lite::Regex;
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
 
-    let re = Regex::new(r"^(?P<m>[0-9]+)(/(?P<n>[0-9]+))?$").expect("valid regex");
+    let (m, n) = match v.split_once('/') {
+        Some((m, n)) => (m.trim(), n.trim()),
+        None => (v.trim(), ""),
+    };
 
-    let mut opt_m = None;
-    let mut opt_n = None;
-
-    if let Some(caps) = re.captures(v.as_str()) {
-        opt_m = caps.name("m").and_then(|m| m.as_str().parse::<u64>().ok());
-        opt_n = caps.name("n").and_then(|n| n.as_str().parse::<u64>().ok());
+    // The number is required, and the total, if present, must be numeric.
+    if !is_digits(m) || !(n.is_empty() || is_digits(n)) {
+        return (None, None);
     }
 
-    (opt_m, opt_n)
+    (m.parse::<u64>().ok(), n.parse::<u64>().ok())
 }
 
 #[cfg(test)]
@@ -434,6 +491,17 @@ mod tests {
         assert_eq!(parse_m_of_n(arc_string("1/2/")), (None, None));
         assert_eq!(parse_m_of_n(arc_string("1/2/2")), (None, None));
         assert_eq!(parse_m_of_n(arc_string("1/99999999999999999999999999999999")), (Some(1), None));
+    }
+
+    #[test]
+    fn verify_parse_m_of_n_whitespace() {
+        assert_eq!(parse_m_of_n(arc_string("3 / 12")), (Some(3), Some(12)));
+        assert_eq!(parse_m_of_n(arc_string(" 3")), (Some(3), None));
+        assert_eq!(parse_m_of_n(arc_string("3/")), (Some(3), None));
+        assert_eq!(parse_m_of_n(arc_string("03/12 ")), (Some(3), Some(12)));
+        assert_eq!(parse_m_of_n(arc_string("3 x / 12")), (None, None));
+        assert_eq!(parse_m_of_n(arc_string(" / 12")), (None, None));
+        assert_eq!(parse_m_of_n(arc_string("3/1 2")), (None, None));
     }
 
     #[test]
@@ -475,5 +543,23 @@ mod tests {
             parse_id3v2_genre(arc_string("(abc)Hello"))[0],
             Some(StandardTag::Genre(arc_string("(abc)Hello")))
         );
+    }
+
+    #[test]
+    fn verify_parse_id3v2_genre_references() {
+        let genre = |s: &str| Some(StandardTag::Genre(arc_string(s)));
+
+        assert_eq!(parse_id3v2_genre(arc_string("13")), [genre("Pop"), None]);
+        assert_eq!(parse_id3v2_genre(arc_string("(13)")), [genre("Pop"), None]);
+        assert_eq!(parse_id3v2_genre(arc_string("(17)Rock")), [genre("Rock"), None]);
+        assert_eq!(parse_id3v2_genre(arc_string("(13)(17)")), [genre("Pop"), genre("Rock")]);
+        assert_eq!(parse_id3v2_genre(arc_string("(51)(39)Noise")), [genre("Noise"), None]);
+        assert_eq!(parse_id3v2_genre(arc_string("RX")), [genre("Remix"), None]);
+        assert_eq!(parse_id3v2_genre(arc_string("CR")), [genre("Cover"), None]);
+        assert_eq!(parse_id3v2_genre(arc_string("(RX)")), [genre("Remix"), None]);
+        assert_eq!(parse_id3v2_genre(arc_string("(CR)")), [genre("Cover"), None]);
+        assert_eq!(parse_id3v2_genre(arc_string("(RX)(CR)")), [genre("Remix"), genre("Cover")]);
+        assert_eq!(parse_id3v2_genre(arc_string("((Rock)")), [genre("(Rock)"), None]);
+        assert_eq!(parse_id3v2_genre(arc_string("Rxx")), [genre("Rxx"), None]);
     }
 }

@@ -17,20 +17,24 @@ use symphonia_core::errors::{Result, decode_error, unsupported_error};
 use symphonia_core::io::{BufReader, FiniteStream, ReadBytes};
 use symphonia_core::meta::RawTag;
 use symphonia_core::meta::RawTagSubField;
-use symphonia_core::meta::{Chapter, RawValue, StandardTag, Tag, Visual};
+use symphonia_core::meta::{Chapter, RawValue, StandardTag, Tag};
 use symphonia_core::units::Time;
 use symphonia_core::util::text;
 
 use lazy_static::lazy_static;
 use log::{debug, warn};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 use crate::id3v2::frames::{FrameResult, Id3v2Chapter, Id3v2TableOfContents};
 use crate::id3v2::sub_fields::*;
+use crate::utils::id3v1::decode_windows_1252_byte;
 use crate::utils::id3v2::get_visual_key_from_picture_type;
 use crate::utils::std_tag::*;
 
-use crate::utils::images::try_get_image_info;
+use crate::utils::images::{try_get_image_info, visual_from_image_data};
+
+/// The owner identifier of a `UFID` frame containing a MusicBrainz recording ID.
+const UFID_OWNER_MUSICBRAINZ: &str = "http://musicbrainz.org";
 
 /// Function pointer to an ID3v2 frame reader.
 pub type FrameReader = fn(BufReader<'_>, &FrameInfo<'_>) -> Result<FrameResult>;
@@ -122,6 +126,10 @@ fn decode_string_buf(buf: &[u8], encoding: Encoding) -> String {
             // Decode as UTF-8.
             String::from_utf8_lossy(buf).into_owned()
         }
+        Encoding::Utf16Bom if is_bomless_utf16le(buf) => {
+            // Decode as UTF-16LE, the byte order of the writers that omit the BOM.
+            text::decode_utf16le_lossy(buf).collect()
+        }
         Encoding::Utf16Bom | Encoding::Utf16Be => {
             // Decode as UTF-16. If a byte-order-mark is present, it will be respected. Otherwise,
             // big-endian is assumed.
@@ -130,15 +138,34 @@ fn decode_string_buf(buf: &[u8], encoding: Encoding) -> String {
     }
 }
 
+/// Returns `true` if `buf`, the text of a frame with the "UTF-16 with BOM" encoding, has no BOM
+/// and is most likely little-endian.
+///
+/// The specification requires a BOM for this encoding, but some writers (that use the native byte
+/// order of Windows) omit it. Without a BOM, the byte order is guessed from the position of the
+/// zero bytes: the high byte of the Latin characters of a string is 0x00, so it is at the odd
+/// offsets of little-endian text, and the even offsets of big-endian text. Big-endian is assumed
+/// if the text is not conclusive.
+fn is_bomless_utf16le(buf: &[u8]) -> bool {
+    if matches!(buf.first_chunk::<2>(), Some([0xfe, 0xff] | [0xff, 0xfe])) {
+        return false;
+    }
+
+    let (even, odd) = buf.chunks_exact(2).fold((0usize, 0usize), |(even, odd), pair| {
+        (even + usize::from(pair[0] == 0), odd + usize::from(pair[1] == 0))
+    });
+
+    odd > even
+}
+
 fn decode_id3v2_iso8859_1(buf: &[u8]) -> impl Iterator<Item = char> + '_ {
     buf.iter().map(|&c| {
         match c {
             // C0 control codes excluding line-feed.
             0x00..=0x09 | 0x0b..=0x1f => char::REPLACEMENT_CHARACTER,
-            // C1 control codes.
-            0x80..=0x9f => char::REPLACEMENT_CHARACTER,
-            // All other non-control characters.
-            _ => char::from(c),
+            // Bytes 0x80 to 0x9f are C1 control codes in ISO-8859-1, but in practice are almost
+            // always Windows-1252 text. All other bytes map to the same Unicode code point.
+            _ => decode_windows_1252_byte(c),
         }
     })
 }
@@ -344,21 +371,14 @@ pub fn read_apic_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Resu
         tags.push(Tag::new_from_parts("", "", Some(StandardTag::Description(Arc::from(desc)))));
     }
 
-    // The remainder of the APIC frame is the image data.
-    // TODO: Apply a limit.
+    // The remainder of the APIC frame is the image data. The frame has already been read into
+    // memory in full, so this is bounded by the size of the tag.
     let data = Box::from(reader.read_buf_bytes_available_ref());
 
     // Try to get information about the image.
     let image_info = try_get_image_info(&data);
 
-    let visual = Visual {
-        media_type: image_info.as_ref().map(|info| info.media_type.clone()).or(media_type),
-        dimensions: image_info.as_ref().map(|info| info.dimensions),
-        color_mode: image_info.as_ref().map(|info| info.color_mode),
-        usage,
-        tags,
-        data,
-    };
+    let visual = visual_from_image_data(data, image_info, media_type, None, usage, tags);
 
     Ok(FrameResult::Visual(visual))
 }
@@ -479,6 +499,7 @@ pub fn read_comm_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Resu
     let encoding = read_encoding(&mut reader)?;
 
     let mut sub_fields = Vec::new();
+    let mut is_itunnorm = false;
 
     // The next three bytes are the language.
     if let Some(lang) = read_lang_code(&mut reader)? {
@@ -487,17 +508,81 @@ pub fn read_comm_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Resu
 
     // Optional content description.
     if let Some(desc) = read_string_ignore_empty(&mut reader, encoding)? {
+        // A description of "iTunNORM" means the comment contains iTunes normalization data.
+        is_itunnorm = desc == "iTunNORM";
         sub_fields.push(RawTagSubField::new(COMM_SHORT_DESCRIPTION, desc));
-        // TODO: A description of "iTunNORM" means the comment contains iTunes normalization data.
     }
 
     // The lyrics.
     let text = read_string(&mut reader, encoding)?;
 
+    if is_itunnorm {
+        return Ok(map_itunnorm(frame, text, sub_fields));
+    }
+
     // Create the tag.
     let raw = RawTag::new_with_sub_fields(frame.id, text, sub_fields.into_boxed_slice());
 
     Ok(map_raw_tag(raw, Some(parse_comment)))
+}
+
+/// Maps an `iTunNORM` comment (iTunes Sound Check data) to a track gain and peak.
+///
+/// The comment is 10 space-separated 8-digit hexadecimal words (see
+/// <https://id3.org/iTunes%20Normalization%20settings>). Words 0-1 are the left/right volume
+/// adjustment relative to 1/1000 W, words 2-3 the same relative to 1/2500 W, and words 6-7 the
+/// peak sample value (up to 32768). iTunes uses the largest of words 0-3 (words 2-3 rebased to
+/// 1/1000 W) to adjust the track: `gain_dB = -10 * log10(max / 1000)`.
+///
+/// The comment itself is not a user comment, so it is only kept as an unmapped raw tag. If it can
+/// not be parsed, only the raw tag is returned.
+fn map_itunnorm(
+    frame: &FrameInfo<'_>,
+    text: String,
+    sub_fields: Vec<RawTagSubField>,
+) -> FrameResult {
+    let words: Option<Vec<u32>> = text
+        .split_ascii_whitespace()
+        .map(|w| if w.len() == 8 { u32::from_str_radix(w, 16).ok() } else { None })
+        .collect();
+
+    let raw = Tag::new(RawTag::new_with_sub_fields(frame.id, text, sub_fields.into_boxed_slice()));
+
+    let words = match words {
+        Some(words) if words.len() == 10 => words,
+        _ => return FrameResult::Tag(raw),
+    };
+
+    let mut tags: SmallVec<[Tag; 2]> = SmallVec::new();
+    tags.push(raw);
+
+    let max_a = f64::from(words[0].max(words[1]));
+    // Rebase 1/2500 W values to 1/1000 W: -10*log10(v/2500) gain equals a 1000-based value of
+    // v / 2.5.
+    let max_b = f64::from(words[2].max(words[3])) / 2.5;
+    let max = max_a.max(max_b);
+
+    if max > 0.0 {
+        let gain = format!("{:.2} dB", -10.0 * (max / 1000.0).log10());
+        tags.push(Tag::new_from_parts(
+            "REPLAYGAIN_TRACK_GAIN",
+            gain.clone(),
+            Some(StandardTag::ReplayGainTrackGain(Arc::new(gain))),
+        ));
+    }
+
+    let peak_word = words[6].max(words[7]);
+
+    if peak_word > 0 {
+        let peak = format!("{:.6}", f64::from(peak_word) / 32768.0);
+        tags.push(Tag::new_from_parts(
+            "REPLAYGAIN_TRACK_PEAK",
+            peak.clone(),
+            Some(StandardTag::ReplayGainTrackPeak(Arc::new(peak))),
+        ));
+    }
+
+    FrameResult::MultipleTags(tags)
 }
 
 /// Reads a `COMR` (commercial) frame.
@@ -566,7 +651,7 @@ pub fn read_crm_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Resul
     let mut sub_fields = vec![RawTagSubField::new(CRM_OWNER, owner)];
 
     if let Some(desc) = desc {
-        sub_fields.push(RawTagSubField::new(CRM_DESRIPTION, desc));
+        sub_fields.push(RawTagSubField::new(CRM_DESCRIPTION, desc));
     }
 
     // Create the tag.
@@ -711,15 +796,157 @@ pub fn read_grid_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Resu
 
 /// Reads a `MCDI` (music CD identifier) frame.
 pub fn read_mcdi_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Result<FrameResult> {
-    // The entire frame is a binary dump of a CD-DA TOC.
-    let buf = reader.read_buf_bytes_ref(reader.byte_len() as usize)?;
+    // The entire frame is a binary dump of a CD-DA TOC (id3v2.4 section 4.5: "the binary dump of
+    // a CD-DA table of contents").
+    let buf = reader.read_buf_bytes_available_ref();
 
-    // TODO: Parse binary MCDI into hex-string based format as specified for the StandardTag.
+    // The standard tag is the uppercase hexadecimal encoding of the binary TOC. The raw value
+    // retains the original binary data.
+    let mut hex = String::with_capacity(buf.len() * 2);
+    for byte in buf {
+        hex.push_str(&format!("{byte:02X}"));
+    }
 
-    // Create the tag.
-    let tag = Tag::new_from_parts(frame.id, buf, None);
+    let std = if hex.is_empty() { None } else { Some(StandardTag::CdToc(Arc::new(hex))) };
 
-    Ok(FrameResult::Tag(tag))
+    Ok(FrameResult::Tag(Tag::new_from_parts(frame.id, buf, std)))
+}
+
+/// Reads a timestamp format byte. Valid values are 1 (MPEG frames) and 2 (milliseconds).
+fn read_timestamp_format(reader: &mut BufReader<'_>) -> Result<u8> {
+    let format = reader.read_u8()?;
+
+    if format != 1 && format != 2 {
+        return decode_error("id3v2: invalid timestamp format");
+    }
+
+    Ok(format)
+}
+
+/// Reads a `SYLT` (synchronised lyrics/text) frame.
+///
+/// The value is the list of text segments. The timestamp of each segment is in the `TIMESTAMPS`
+/// sub-field at the same index.
+pub fn read_sylt_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Result<FrameResult> {
+    let encoding = read_encoding(&mut reader)?;
+
+    let mut sub_fields = Vec::new();
+
+    if let Some(lang) = read_lang_code(&mut reader)? {
+        sub_fields.push(RawTagSubField::new(SYLT_LANGUAGE, lang));
+    }
+
+    sub_fields
+        .push(RawTagSubField::new(TIMING_TIMESTAMP_FORMAT, read_timestamp_format(&mut reader)?));
+    // 0: other, 1: lyrics, 2: text transcription, 3: movement/part name, 4: events, 5: chord,
+    // 6: trivia/pop-up information, 7: web page URLs, 8: image URLs.
+    sub_fields.push(RawTagSubField::new(SYLT_CONTENT_TYPE, reader.read_u8()?));
+
+    if let Some(desc) = read_string_ignore_empty(&mut reader, encoding)? {
+        sub_fields.push(RawTagSubField::new(SYLT_DESCRIPTION, desc));
+    }
+
+    let mut texts = Vec::new();
+    let mut times = Vec::new();
+
+    while reader.bytes_available() > 0 {
+        texts.push(read_string(&mut reader, encoding)?);
+        times.push(reader.read_be_u32()?.to_string());
+    }
+
+    sub_fields.push(RawTagSubField::new(TIMING_TIMESTAMPS, times));
+
+    let raw = RawTag::new_with_sub_fields(frame.id, texts, sub_fields.into_boxed_slice());
+
+    Ok(FrameResult::Tag(Tag::new(raw)))
+}
+
+/// Reads an `ETCO` (event timing codes) frame.
+///
+/// The value is the list of event types as decimal strings. The timestamp of each event is in the
+/// `TIMESTAMPS` sub-field at the same index.
+pub fn read_etco_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Result<FrameResult> {
+    let format = read_timestamp_format(&mut reader)?;
+
+    let mut events = Vec::new();
+    let mut times = Vec::new();
+
+    while reader.bytes_available() > 0 {
+        events.push(reader.read_u8()?.to_string());
+        times.push(reader.read_be_u32()?.to_string());
+    }
+
+    let sub_fields = vec![
+        RawTagSubField::new(TIMING_TIMESTAMP_FORMAT, format),
+        RawTagSubField::new(TIMING_TIMESTAMPS, times),
+    ];
+
+    let raw = RawTag::new_with_sub_fields(frame.id, events, sub_fields.into_boxed_slice());
+
+    Ok(FrameResult::Tag(Tag::new(raw)))
+}
+
+/// Reads a `SYTC` (synchronised tempo codes) frame.
+///
+/// The value is the list of tempos (BPM) as decimal strings. A tempo byte of 0xff is followed by a
+/// second byte that is added to it. The timestamp of each tempo is in the `TIMESTAMPS` sub-field
+/// at the same index.
+pub fn read_sytc_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Result<FrameResult> {
+    let format = read_timestamp_format(&mut reader)?;
+
+    let mut tempos = Vec::new();
+    let mut times = Vec::new();
+
+    while reader.bytes_available() > 0 {
+        let mut tempo = u16::from(reader.read_u8()?);
+
+        if tempo == 0xff {
+            tempo += u16::from(reader.read_u8()?);
+        }
+
+        tempos.push(tempo.to_string());
+        times.push(reader.read_be_u32()?.to_string());
+    }
+
+    let sub_fields = vec![
+        RawTagSubField::new(TIMING_TIMESTAMP_FORMAT, format),
+        RawTagSubField::new(TIMING_TIMESTAMPS, times),
+    ];
+
+    let raw = RawTag::new_with_sub_fields(frame.id, tempos, sub_fields.into_boxed_slice());
+
+    Ok(FrameResult::Tag(Tag::new(raw)))
+}
+
+/// Reads an `EQU2` (equalisation 2) frame.
+///
+/// The value is the identification string. The adjustment points are in the `FREQUENCIES_HZ`
+/// (stored in 1/2 Hz units) and `ADJUSTMENTS_DB` (stored in 1/512 dB units) sub-fields.
+pub fn read_equ2_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Result<FrameResult> {
+    // 0: band, 1: linear interpolation.
+    let method = reader.read_u8()?;
+    let ident = read_string(&mut reader, Encoding::Iso8859_1)?;
+
+    let mut freqs = Vec::new();
+    let mut adjusts = Vec::new();
+
+    while reader.bytes_available() > 0 {
+        let freq = reader.read_be_u16()?;
+        let adjust = reader.read_be_u16()? as i16;
+
+        freqs.push((f64::from(freq) / 2.0).to_string());
+        adjusts.push((f64::from(adjust) / 512.0).to_string());
+    }
+
+    let sub_fields = vec![
+        RawTagSubField::new(EQU2_INTERPOLATION_METHOD, method),
+        RawTagSubField::new(EQU2_FREQUENCIES_HZ, freqs),
+        RawTagSubField::new(EQU2_ADJUSTMENTS_DB, adjusts),
+    ];
+
+    let raw = RawTag::new_with_sub_fields(frame.id, ident, sub_fields.into_boxed_slice());
+
+    Ok(FrameResult::Tag(Tag::new(raw)))
 }
 
 /// Reads a `OWNE` (terms of use) frame.
@@ -775,8 +1002,9 @@ pub fn read_popm_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Resu
     // not. Add the user's email and play counter as sub-fields.
     let raw = RawTag::new_with_sub_fields(frame.id, rating, sub_fields.into_boxed_slice());
 
-    // Create the tag.
-    let tag = Tag::new(raw);
+    // Create the tag. The rating byte (0-255) is mapped to a rating in PPM.
+    let ppm = (u64::from(rating) * 2_000_000 + 255) / 510;
+    let tag = Tag::new_std(raw, StandardTag::Rating(ppm as u32));
 
     Ok(FrameResult::Tag(tag))
 }
@@ -843,65 +1071,141 @@ pub fn read_text_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Resu
     Ok(map_raw_tag(RawTag::new(frame.id, text), frame.raw_tag_parser))
 }
 
-/// Reads a `TIPL` (involved people frame).
+/// Reads a `TIPL`/`IPLS` (involved people list) frame.
 pub fn read_tipl_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Result<FrameResult> {
     // The first byte of the frame is the encoding.
     let encoding = read_encoding(&mut reader)?;
     // Read 1 or more strings.
     let text = read_string_list(&mut reader, encoding)?;
 
-    // This frame should contain a list of pairs, where the first item in each pair is the function,
-    // and the second item is the person (or persons) involved in that function.
-    //
-    // Parsing this frame into standard tags could be error prone. If any of the following criteria
-    // are not met, then the frame will be treated as a text frame with no standard tag(s) assigned:
-    //
-    //   1. The raw value MUST be a string list.
-    //   2. The string list MUST contain an even number of elements.
-    //   3. For each pair, the first item MUST map to a raw tag parser.
-    //
-    // Pre-validate these conditions to prevent doing extra work in the case all conditions do not
-    // match.
-    let is_parseable = match text {
-        RawValue::StringList(ref list) if list.len() % 2 == 0 => {
-            list.chunks_exact(2).all(|pair| TIPL_FUNC_PARSERS.contains_key(pair[0].as_str()))
-        }
-        _ => false,
-    };
+    // The frame contains a list of pairs, where the first item in each pair is the function, and
+    // the second item is the person (or persons) involved in that function. Pairs with a function
+    // that has no standard tag are only kept in the raw tag.
+    Ok(map_credit_pairs(RawTag::new(frame.id, text), |func| {
+        TIPL_FUNC_PARSERS.get(func.to_ascii_lowercase().as_str()).copied()
+    }))
+}
 
-    let raw = RawTag::new(frame.id, text);
+/// Reads a `TMCL` (musician credits list) frame.
+pub fn read_tmcl_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Result<FrameResult> {
+    // The first byte of the frame is the encoding.
+    let encoding = read_encoding(&mut reader)?;
+    // Read 1 or more strings.
+    let text = read_string_list(&mut reader, encoding)?;
 
-    if is_parseable {
-        // Return standard tags per function.
-        let mut tags: SmallVec<[Tag; 2]> = Default::default();
+    // The frame contains a list of pairs, where the first item in each pair is the instrument (or
+    // role), and the second item is the musician. Every musician is a performer. The role is
+    // retained in the raw tag.
+    Ok(map_credit_pairs(RawTag::new(frame.id, text), |_| Some(parse_performer as RawTagParser)))
+}
 
-        if let RawValue::StringList(list) = &raw.value {
-            // Iterate over all pairs, and parse them into standard tags.
+/// Maps a raw tag containing a list of (role, person) pairs to standard tags. `parser_for_role`
+/// returns the parser to apply to the person for a role, if any. If no pair can be mapped, or the
+/// list is not a list of pairs, the raw tag is returned as-is.
+fn map_credit_pairs(
+    raw: RawTag,
+    parser_for_role: impl Fn(&str) -> Option<RawTagParser>,
+) -> FrameResult {
+    let mut tags: SmallVec<[Tag; 2]> = Default::default();
+
+    if let RawValue::StringList(list) = &raw.value {
+        if list.len() % 2 == 0 {
             for pair in list.chunks_exact(2) {
-                // Safety: Pre-checked above all pairs can be parsed.
-                let parser = TIPL_FUNC_PARSERS
-                    .get(pair[0].as_str())
-                    .expect("pre-checked that pair key exists in TIPL_FUNC_PARSERS");
+                let person = pair[1].trim();
 
-                // Parse raw value into standard tag.
-                match parser(Arc::new(pair[1].clone())) {
-                    [Some(std), None] => tags.push(Tag::new_std(raw.clone(), std)),
-                    [None, Some(std)] => tags.push(Tag::new_std(raw.clone(), std)),
-                    [Some(std0), Some(std1)] => {
-                        tags.push(Tag::new_std(raw.clone(), std0));
-                        tags.push(Tag::new_std(raw.clone(), std1));
+                if person.is_empty() {
+                    continue;
+                }
+
+                if let Some(parser) = parser_for_role(pair[0].trim()) {
+                    for std in parser(Arc::new(person.to_string())).into_iter().flatten() {
+                        tags.push(Tag::new_std(raw.clone(), std));
                     }
-                    _ => debug!("tipl frame pair value failed to parse into standard tag"),
                 }
             }
         }
-
-        Ok(FrameResult::MultipleTags(tags))
     }
-    else {
-        // Return as text frame.
+
+    if tags.is_empty() { FrameResult::Tag(Tag::new(raw)) } else { FrameResult::MultipleTags(tags) }
+}
+
+/// Reads a `RVA2` (relative volume adjustment 2) frame. The master channel adjustment of a frame
+/// identified as "track" or "album" is mapped to the ReplayGain gain and peak standard tags.
+pub fn read_rva2_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Result<FrameResult> {
+    let data = reader.read_buf_bytes_available_ref();
+    let raw = RawTag::new(frame.id, data);
+
+    let mut tags: SmallVec<[Tag; 2]> = Default::default();
+
+    if let Some((id, gain, peak)) = parse_rva2_master(data) {
+        let gain = Arc::new(format!("{gain:.2} dB"));
+        let peak = peak.map(|peak| Arc::new(format!("{peak:.6}")));
+
+        let (gain_tag, peak_tag) = if id.eq_ignore_ascii_case("track") {
+            (
+                Some(StandardTag::ReplayGainTrackGain(gain)),
+                peak.map(StandardTag::ReplayGainTrackPeak),
+            )
+        }
+        else if id.eq_ignore_ascii_case("album") {
+            (
+                Some(StandardTag::ReplayGainAlbumGain(gain)),
+                peak.map(StandardTag::ReplayGainAlbumPeak),
+            )
+        }
+        else {
+            (None, None)
+        };
+
+        for std in [gain_tag, peak_tag].into_iter().flatten() {
+            tags.push(Tag::new_std(raw.clone(), std));
+        }
+    }
+
+    if tags.is_empty() {
         Ok(FrameResult::Tag(Tag::new(raw)))
     }
+    else {
+        Ok(FrameResult::MultipleTags(tags))
+    }
+}
+
+/// Parses the identification and master channel adjustment of a `RVA2` frame body. Returns the
+/// identification, the adjustment in dB, and the peak normalised to full scale (if present).
+fn parse_rva2_master(data: &[u8]) -> Option<(String, f64, Option<f64>)> {
+    // The identification is a null-terminated ISO-8859-1 string.
+    let end = data.iter().position(|&b| b == 0)?;
+    let id: String = data[..end].iter().map(|&b| char::from(b)).collect();
+    let mut rest = &data[end + 1..];
+
+    // Each channel: type (1 byte), adjustment (i16, 1/512 dB), peak bits (1 byte), then the peak
+    // volume in ceil(bits / 8) bytes.
+    while rest.len() >= 4 {
+        let channel_type = rest[0];
+        let adjustment = i16::from_be_bytes([rest[1], rest[2]]);
+        let peak_bytes = usize::from(rest[3]).div_ceil(8);
+
+        let peak_data = rest.get(4..4 + peak_bytes)?;
+
+        // Channel type 1 is the master volume.
+        if channel_type == 1 {
+            let peak = if peak_bytes > 0 && peak_bytes <= 8 {
+                // The peak is a big-endian fixed-point value where full scale is half the range of
+                // the bytes used to store it.
+                let value = peak_data.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b));
+                Some(value as f64 / (1u64 << (8 * peak_bytes - 1)) as f64)
+            }
+            else {
+                None
+            };
+
+            return Some((id, f64::from(adjustment) / 512.0, peak));
+        }
+
+        rest = &rest[4 + peak_bytes..];
+    }
+
+    None
 }
 
 /// Reads a `TXXX` (user defined) text frame.
@@ -933,15 +1237,31 @@ pub fn read_ufid_frame(mut reader: BufReader<'_>, frame: &FrameInfo<'_>) -> Resu
 
     // 64-bytes is the limit of the identifier.
     if id.len() > 64 {
-        return decode_error("ufid: ufid indentifier exceeds 64 bytes");
+        return decode_error("ufid: ufid identifier exceeds 64 bytes");
     }
+
+    // The MusicBrainz recording ID is stored as an ASCII UUID string in a UFID frame owned by
+    // "http://musicbrainz.org".
+    let std = if owner.eq_ignore_ascii_case(UFID_OWNER_MUSICBRAINZ) {
+        str::from_utf8(id)
+            .ok()
+            .map(|id| id.trim_end_matches('\0'))
+            .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()))
+            .map(|id| StandardTag::MusicBrainzRecordingId(Arc::new(id.to_string())))
+    }
+    else {
+        None
+    };
 
     let sub_fields = vec![RawTagSubField::new(UFID_OWNER, owner)];
 
     // Create the tag.
     let raw = RawTag::new_with_sub_fields(frame.id, id, sub_fields.into_boxed_slice());
 
-    Ok(FrameResult::Tag(Tag::new(raw)))
+    Ok(FrameResult::Tag(match std {
+        Some(std) => Tag::new_std(raw, std),
+        None => Tag::new(raw),
+    }))
 }
 
 /// Reads all URL frames except for `WXXX`.
@@ -1025,37 +1345,75 @@ pub fn skip_frame(_: BufReader<'_>, frame: &FrameInfo<'_>) -> Result<FrameResult
     Ok(FrameResult::Skipped)
 }
 
-/// Attempt to map the raw tag into one or more standard tags.
-fn map_raw_tag(raw: RawTag, parser: Option<RawTagParser>) -> FrameResult {
-    if let Some(parser) = parser {
-        // A parser was provided.
-        if let RawValue::String(value) = &raw.value {
-            // Parse and return frame result.
-            match parser(value.clone()) {
-                [Some(std), None] => {
-                    // One raw tag yielded one standard tag.
-                    return FrameResult::Tag(Tag::new_std(raw, std));
-                }
-                [None, Some(std)] => {
-                    // One raw tag yielded one standard tag.
-                    return FrameResult::Tag(Tag::new_std(raw, std));
-                }
-                [Some(std0), Some(std1)] => {
-                    // One raw tag yielded two standards tags.
-                    let tags = smallvec![Tag::new_std(raw.clone(), std0), Tag::new_std(raw, std1)];
-                    return FrameResult::MultipleTags(tags);
-                }
-                // The raw value could not be parsed.
-                _ => (),
+/// Attempt to map a single-valued raw tag into zero or more standard tags, appending the resulting
+/// tags to `tags`. If the value cannot be mapped, the raw tag is appended as-is.
+fn map_single_raw_tag(raw: RawTag, parser: RawTagParser, tags: &mut SmallVec<[Tag; 2]>) {
+    if let RawValue::String(value) = &raw.value {
+        // Parse and return frame result.
+        match parser(value.clone()) {
+            [Some(std), None] | [None, Some(std)] => {
+                // One raw tag yielded one standard tag.
+                tags.push(Tag::new_std(raw, std));
+                return;
             }
+            [Some(std0), Some(std1)] => {
+                // One raw tag yielded two standards tags.
+                tags.push(Tag::new_std(raw.clone(), std0));
+                tags.push(Tag::new_std(raw, std1));
+                return;
+            }
+            // The raw value could not be parsed.
+            _ => (),
         }
     }
 
     // Could not parse, add a raw tag.
+    tags.push(Tag::new(raw));
+}
+
+/// Attempt to map the raw tag into one or more standard tags.
+///
+/// If the raw tag has multiple values (a list of strings) and a parser is provided, each value is
+/// mapped individually, yielding one or more tags per value.
+fn map_raw_tag(raw: RawTag, parser: Option<RawTagParser>) -> FrameResult {
+    if let Some(parser) = parser {
+        let mut tags: SmallVec<[Tag; 2]> = SmallVec::new();
+
+        match &raw.value {
+            RawValue::String(_) => {
+                map_single_raw_tag(raw, parser, &mut tags);
+            }
+            RawValue::StringList(values) => {
+                // A multi-valued frame. Map each non-empty value on its own.
+                for value in values.iter().filter(|value| !value.is_empty()) {
+                    let single = RawTag {
+                        key: raw.key.clone(),
+                        value: RawValue::from(value.clone()),
+                        sub_fields: raw.sub_fields.clone(),
+                    };
+
+                    map_single_raw_tag(single, parser, &mut tags);
+                }
+
+                // If all values were empty, keep the original raw tag.
+                if tags.is_empty() {
+                    tags.push(Tag::new(raw));
+                }
+            }
+            _ => tags.push(Tag::new(raw)),
+        }
+
+        return match tags.len() {
+            1 => FrameResult::Tag(tags.remove(0)),
+            _ => FrameResult::MultipleTags(tags),
+        };
+    }
+
+    // No parser, add a raw tag.
     FrameResult::Tag(Tag::new(raw))
 }
 
-// Loopup tables.
+// Lookup tables.
 
 // Mapping TXXX descriptions to raw tag parsers.
 lazy_static! {
@@ -1067,7 +1425,16 @@ lazy_static! {
         m.insert("asin", parse_ident_asin);
         m.insert("barcode", parse_ident_barcode);
         m.insert("catalognumber", parse_ident_catalog_number);
+        m.insert("albumsort", parse_sort_album);
+        m.insert("artistsort", parse_sort_artist);
+        m.insert("arranger", parse_arranger);
         m.insert("composersort", parse_sort_composer);
+        m.insert("conductor", parse_conductor);
+        m.insert("grouping", parse_grouping);
+        m.insert("label", parse_label);
+        m.insert("lyricist", parse_lyricist);
+        m.insert("mood", parse_mood);
+        m.insert("movementname", parse_movement_name);
         m.insert("itunesadvistory", parse_itunes_content_advisory);
         m.insert("license", parse_license);
         m.insert("musicbrainz album artist id", parse_musicbrainz_album_artist_id);
@@ -1082,7 +1449,12 @@ lazy_static! {
         m.insert("musicbrainz release group id", parse_musicbrainz_release_group_id);
         m.insert("musicbrainz release track id", parse_musicbrainz_release_track_id);
         m.insert("musicbrainz trm id", parse_musicbrainz_trm_id);
+        m.insert("originaldate", parse_original_release_date);
+        m.insert("originalyear", parse_original_release_year);
+        m.insert("performer", parse_performer);
+        m.insert("publisher", parse_label);
         m.insert("musicbrainz work id", parse_musicbrainz_work_id);
+        m.insert("remixer", parse_remixer);
         m.insert("releasedate", parse_release_date);
         m.insert("replaygain_album_gain", parse_replaygain_album_gain);
         m.insert("replaygain_album_peak", parse_replaygain_album_peak);
@@ -1092,6 +1464,8 @@ lazy_static! {
         m.insert("replaygain_track_peak", parse_replaygain_track_peak);
         m.insert("replaygain_track_range", parse_replaygain_track_range);
         m.insert("script", parse_script);
+        m.insert("subtitle", parse_track_subtitle);
+        m.insert("titlesort", parse_sort_track_title);
         m.insert("work", parse_work);
         m.insert("writer", parse_writer);
         m
@@ -1103,16 +1477,58 @@ lazy_static! {
     static ref TIPL_FUNC_PARSERS: RawTagParserMap = {
         let mut m: RawTagParserMap = HashMap::new();
         m.insert("arranger", parse_arranger);
-        m.insert("engineer", parse_engineer);
+        m.insert("composer", parse_composer);
+        m.insert("conductor", parse_conductor);
         m.insert("dj-mix", parse_mix_dj);
+        m.insert("engineer", parse_engineer);
+        m.insert("lyricist", parse_lyricist);
         m.insert("mix", parse_mix_engineer);
+        m.insert("performer", parse_performer);
         m.insert("producer", parse_producer);
+        m.insert("remixer", parse_remixer);
         m
     };
 }
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn verify_nested_chap_depth_limited() {
+        use crate::id3v2::frames::{FrameResult, read_id3v2p3_frame};
+
+        // Build CHAP frames nested 10,000 deep, each containing the next.
+        fn chap(inner: &[u8]) -> Vec<u8> {
+            let mut body = b"c\0".to_vec();
+            body.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+            body.extend_from_slice(&[0xff; 8]);
+            body.extend_from_slice(inner);
+            let mut f = b"CHAP".to_vec();
+            f.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            f.extend_from_slice(&[0, 0]);
+            f.extend_from_slice(&body);
+            f
+        }
+
+        let mut data = chap(&[]);
+        for _ in 0..10_000 {
+            data = chap(&data);
+        }
+
+        let result = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                read_id3v2p3_frame(&mut BufReader::new(&data), 0).map(|r| match r {
+                    FrameResult::Chapter(c) => Some(c.chapter.end_time.is_some()),
+                    _ => None,
+                })
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        assert_eq!(result.unwrap(), Some(true));
+    }
     use super::Encoding;
 
     use symphonia_core::io::BufReader;
@@ -1332,5 +1748,27 @@ mod tests {
             read_string_list(&mut BufReader::new(b"\0\0"), Encoding::Utf8).unwrap(),
             RawValue::StringList(Arc::new(vec!["".to_string(), "".to_string()]))
         );
+    }
+
+    /// ISO-8859-1 text decodes bytes 0x80-0x9f as Windows-1252.
+    #[test]
+    fn verify_decode_iso8859_1_windows_1252() {
+        use super::decode_string_buf;
+
+        assert_eq!(
+            decode_string_buf(b"It\x92s a \x93test\x94", Encoding::Iso8859_1),
+            "It\u{2019}s a \u{201c}test\u{201d}"
+        );
+        assert_eq!(
+            decode_string_buf(b"\x80 \x96 \x97 \x99", Encoding::Iso8859_1),
+            "\u{20ac} \u{2013} \u{2014} \u{2122}"
+        );
+        // The five code points undefined in Windows-1252.
+        assert_eq!(
+            decode_string_buf(b"\x81\x8d\x8f\x90\x9d", Encoding::Iso8859_1),
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}"
+        );
+        // C0 control codes other than line-feed are still replaced, Latin-1 is unchanged.
+        assert_eq!(decode_string_buf(b"a\x01\nb\xe9", Encoding::Iso8859_1), "a\u{fffd}\nb\u{e9}");
     }
 }

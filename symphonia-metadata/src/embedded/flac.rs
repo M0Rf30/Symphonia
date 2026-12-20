@@ -24,7 +24,10 @@ use symphonia_core::units::{TimeBase, Timestamp};
 
 use crate::embedded::vorbis;
 use crate::utils::id3v2::get_visual_key_from_picture_type;
-use crate::utils::images::try_get_image_info;
+use crate::utils::images::{try_get_image_info, visual_from_image_data};
+
+#[cfg(feature = "write")]
+pub mod write;
 
 pub const FLAC_METADATA_INFO: MetadataInfo = MetadataInfo {
     metadata: METADATA_ID_FLAC,
@@ -33,7 +36,7 @@ pub const FLAC_METADATA_INFO: MetadataInfo = MetadataInfo {
 };
 
 /// Converts a string of bytes to an ASCII string if all characters are within the printable ASCII
-/// range. If a null byte is encounted, the string terminates at that point.
+/// range. If a null byte is encountered, the string terminates at that point.
 fn printable_ascii_to_string(bytes: &[u8]) -> Option<String> {
     let mut result = String::with_capacity(bytes.len());
 
@@ -62,8 +65,8 @@ pub fn read_flac_comment_block<B: ReadBytes>(
 pub fn read_flac_picture_block<B: ReadBytes>(reader: &mut B) -> Result<Visual> {
     let type_enc = reader.read_be_u32()?;
 
-    // Read the Media Type length in bytes.
-    // TODO: Apply a limit.
+    // Read the Media Type length in bytes. The read below allocates incrementally and fails at the
+    // end of the stream, so the allocation is bounded by the data actually present in the block.
     let media_type_len = reader.read_be_u32()? as usize;
 
     // Read the Media Type bytes
@@ -80,8 +83,7 @@ pub fn read_flac_picture_block<B: ReadBytes>(reader: &mut B) -> Result<Visual> {
 
     let mut tags = vec![];
 
-    // Read the description length in bytes.
-    // TODO: Apply a limit.
+    // Read the description length in bytes. Bounded by the data present, as with the media type.
     let desc_len = reader.read_be_u32()? as usize;
 
     // Read the description bytes.
@@ -112,8 +114,8 @@ pub fn read_flac_picture_block<B: ReadBytes>(reader: &mut B) -> Result<Visual> {
     // 0, the image does not used indexed colours.
     let _color_mode = reader.read_be_u32()?;
 
-    // Read the image data length in bytes.
-    // TODO: Apply a limit.
+    // Read the image data length in bytes. The read below allocates incrementally and fails at the
+    // end of the stream, so the allocation is bounded by the data actually present in the block.
     let data_len = reader.read_be_u32()? as usize;
 
     // Read the image data.
@@ -123,14 +125,14 @@ pub fn read_flac_picture_block<B: ReadBytes>(reader: &mut B) -> Result<Visual> {
     // will be preferred over what's been stated in the picture block.
     let image_info = try_get_image_info(&data);
 
-    Ok(Visual {
-        media_type: image_info.as_ref().map(|info| info.media_type.clone()).or(media_type),
-        dimensions: image_info.as_ref().map(|info| info.dimensions).or(dimensions),
-        color_mode: image_info.as_ref().map(|info| info.color_mode),
-        usage: get_visual_key_from_picture_type(type_enc),
-        tags,
+    Ok(visual_from_image_data(
         data,
-    })
+        image_info,
+        media_type,
+        dimensions,
+        get_visual_key_from_picture_type(type_enc),
+        tags,
+    ))
 }
 
 /// Read a seek table metadata block as a seek index.
@@ -303,26 +305,45 @@ fn read_flac_cuesheet_track<B: ReadBytes>(
         }
     }
 
-    let n_indicies = reader.read_u8()? as usize;
+    let n_indices = reader.read_u8()? as usize;
 
-    // For CD-DA cuesheets, the track index cannot exceed 100 indicies.
-    if is_cdda && n_indicies > 100 {
-        return decode_error("flac: cuesheet track indicies cannot exceed 100 for CD-DA");
+    // For CD-DA cuesheets, the track index cannot exceed 100 indices.
+    if is_cdda && n_indices > 100 {
+        return decode_error("flac: cuesheet track indices cannot exceed 100 for CD-DA");
     }
 
-    // If the track contains indicies, then one chapter will be created per index, and a chapter
+    // If the track contains indices, then one chapter will be created per index, and a chapter
     // group returned.
-    if n_indicies > 0 {
+    if n_indices > 0 {
         let mut group = ChapterGroup {
-            items: Vec::with_capacity(n_indicies),
+            items: Vec::with_capacity(n_indices),
             tags: vec![isrc],
             visuals: vec![],
         };
 
         // Add each index as a chapter.
-        for _ in 0..n_indicies {
-            let index = read_flac_cuesheet_track_index(reader, is_cdda, n_offset_samples, tb)?;
+        let mut prev_idx_number = None;
 
+        for _ in 0..n_indices {
+            let (idx_number, index) =
+                read_flac_cuesheet_track_index(reader, is_cdda, n_offset_samples, tb)?;
+
+            // RFC 9639, 8.7.1.2: for CD-DA, the first index point number of a track is 0 or 1,
+            // and subsequent numbers increase by 1 (so they are unique).
+            if is_cdda {
+                let valid = match prev_idx_number {
+                    None => idx_number <= 1,
+                    Some(prev) => u16::from(idx_number) == u16::from(prev) + 1,
+                };
+
+                if !valid {
+                    return decode_error(
+                        "flac: cuesheet track index numbers are invalid for CD-DA",
+                    );
+                }
+            }
+
+            prev_idx_number = Some(idx_number);
             group.items.push(ChapterGroupItem::Chapter(index));
         }
 
@@ -334,7 +355,7 @@ fn read_flac_cuesheet_track<B: ReadBytes>(
             i64::MAX
         });
 
-        // If the track has no indicies, return a single chapter.
+        // If the track has no indices, return a single chapter.
         let chapter = Chapter {
             start_time: tb.calc_time_saturating(Timestamp::from(start_ts)),
             end_time: None,
@@ -353,7 +374,7 @@ fn read_flac_cuesheet_track_index<B: ReadBytes>(
     is_cdda: bool,
     track_ts: u64,
     tb: TimeBase,
-) -> Result<Chapter> {
+) -> Result<(u8, Chapter)> {
     let n_offset_samples = reader.read_be_u64()?;
     let idx_number_raw = reader.read_be_u32()?;
 
@@ -370,9 +391,7 @@ fn read_flac_cuesheet_track_index<B: ReadBytes>(
         return decode_error("flac: cuesheet track index reserved bits should be 0");
     }
 
-    // Upper 8 bits is the index number.
-    // TODO: Should be 0 or 1 for the first index for CD-DA. It should also not exceed 100 for
-    //       CD-DA.
+    // Upper 8 bits is the index number. The CD-DA numbering is validated by the caller.
     let idx_number = ((idx_number_raw & 0xff00_0000) >> 24) as u8;
 
     // Calculate the track index's starting timestamp. Clamp it to the maximum
@@ -384,7 +403,7 @@ fn read_flac_cuesheet_track_index<B: ReadBytes>(
             i64::MAX
         });
 
-    Ok(Chapter {
+    let chapter = Chapter {
         start_time: tb.calc_time_saturating(Timestamp::from(start_ts)),
         end_time: None,
         start_byte: None,
@@ -395,7 +414,9 @@ fn read_flac_cuesheet_track_index<B: ReadBytes>(
             Some(StandardTag::CdTrackIndex(idx_number)),
         )],
         visuals: Vec::new(),
-    })
+    };
+
+    Ok((idx_number, chapter))
 }
 
 /// Convert a buffer slice containing most ASCII into a string identifier.
@@ -419,4 +440,55 @@ fn escape_identifier(buf: &[u8]) -> String {
     }
 
     ident
+}
+
+#[cfg(test)]
+mod tests {
+    use symphonia_core::errors::Error;
+    use symphonia_core::io::BufReader;
+
+    use super::*;
+
+    /// A CD-DA cuesheet with one track whose index points have the given numbers.
+    fn cdda_cuesheet(index_numbers: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 128]; // Catalog number.
+        buf.extend_from_slice(&0u64.to_be_bytes()); // Lead-in.
+        buf.push(0x80); // CD-DA.
+        buf.extend_from_slice(&[0; 258]); // Reserved.
+        buf.push(1); // Number of tracks.
+
+        buf.extend_from_slice(&0u64.to_be_bytes()); // Track offset.
+        buf.push(1); // Track number.
+        buf.extend_from_slice(&[0; 12]); // ISRC.
+        buf.extend_from_slice(&[0; 14]); // Flags and reserved.
+        buf.push(index_numbers.len() as u8);
+
+        for (i, &number) in index_numbers.iter().enumerate() {
+            buf.extend_from_slice(&(588 * i as u64).to_be_bytes()); // Index offset.
+            buf.push(number);
+            buf.extend_from_slice(&[0; 3]); // Reserved.
+        }
+        buf
+    }
+
+    /// RFC 9639, 8.7.1.2: CD-DA index point numbers start at 0 or 1 and increase by 1.
+    #[test]
+    fn verify_cdda_index_numbering() {
+        let Some(tb) = TimeBase::try_new(1, 44100)
+        else {
+            panic!("valid time base")
+        };
+        let read = |numbers: &[u8]| {
+            read_flac_cuesheet_block(&mut BufReader::new(&cdda_cuesheet(numbers)), tb)
+        };
+
+        assert!(read(&[0, 1, 2]).is_ok());
+        assert!(read(&[1, 2]).is_ok());
+        // The first index point is not 0 or 1.
+        assert!(matches!(read(&[2, 3]), Err(Error::DecodeError(_))));
+        // Skipped, repeated, and decreasing numbers.
+        assert!(matches!(read(&[1, 3]), Err(Error::DecodeError(_))));
+        assert!(matches!(read(&[1, 1]), Err(Error::DecodeError(_))));
+        assert!(matches!(read(&[1, 0]), Err(Error::DecodeError(_))));
+    }
 }
