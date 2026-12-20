@@ -52,7 +52,7 @@ use window::Windows;
 pub struct VorbisDecoder {
     /// Decoder options.
     opts: AudioDecoderOptions,
-    /// Codec paramters.
+    /// Codec parameters.
     params: AudioCodecParameters,
     /// Identity header.
     ident: IdentHeader,
@@ -114,7 +114,7 @@ impl VorbisDecoder {
         // Map the channels
         let channels = match vorbis_channels_to_channels(ident.n_channels) {
             Some(channels) => channels,
-            _ => return unsupported_error("vorbis: unknown channel map (fix me)"),
+            _ => return decode_error("vorbis: no channels"),
         };
 
         // Initialize the output buffer.
@@ -123,8 +123,9 @@ impl VorbisDecoder {
         let imdct_short = Imdct::new((1 << ident.bs0_exp) >> 1);
         let imdct_long = Imdct::new((1 << ident.bs1_exp) >> 1);
 
-        // TODO: Should this be half the block size?
-        let duration = 1 << ident.bs1_exp;
+        // A packet renders a quarter of the previous and current block sizes, which is at most half
+        // of the long block size.
+        let duration = 1 << (ident.bs1_exp - 1);
 
         let dsp =
             Dsp { windows, channels: dsp_channels, imdct_short, imdct_long, prev_block_flag: None };
@@ -249,6 +250,7 @@ impl VorbisDecoder {
 
         // Section 4.3.5 - Inverse Coupling
 
+        // The coupling steps must be undone in reverse order of the steps in the bitstream.
         for coupling in mapping.couplings.iter().rev() {
             debug_assert!(coupling.magnitude_ch != coupling.angle_ch);
 
@@ -487,6 +489,11 @@ struct Setup {
     modes: Vec<Mode>,
 }
 
+/// Sub-byte padding after the framing flag is normal; only whole unparsed bytes are notable.
+fn has_unparsed_setup_bytes(bits_left: u64) -> bool {
+    bits_left >= 8
+}
+
 fn read_setup(reader: &mut BufReader<'_>, ident: &IdentHeader) -> Result<Setup> {
     // The packet type must be an setup header.
     let packet_type = reader.read_u8()?;
@@ -513,10 +520,10 @@ fn read_setup(reader: &mut BufReader<'_>, ident: &IdentHeader) -> Result<Setup> 
     read_time_domain_transforms(&mut bs)?;
 
     // Read floors.
-    let floors = read_floors(&mut bs, ident.bs0_exp, ident.bs1_exp, codebooks.len() as u8)?;
+    let floors = read_floors(&mut bs, ident.bs0_exp, ident.bs1_exp, codebooks.len())?;
 
     // Read residues.
-    let residues = read_residues(&mut bs, codebooks.len() as u8)?;
+    let residues = read_residues(&mut bs, codebooks.len())?;
 
     // Read channel mappings.
     let mappings =
@@ -530,18 +537,34 @@ fn read_setup(reader: &mut BufReader<'_>, ident: &IdentHeader) -> Result<Setup> 
         return decode_error("vorbis: setup header framing flag unset");
     }
 
-    // Extra bits less than a byte (< 8 bits) are expected padding to align to
-    // a byte boundary. Only log if there are leftover full bytes.
-    if bs.bits_left() >= 8 {
+    if has_unparsed_setup_bytes(bs.bits_left()) {
         debug!("vorbis: leftover bits in setup head extra data");
     }
 
     Ok(Setup { codebooks, floors, residues, mappings, modes })
 }
 
+/// The maximum total number of VQ lookup table elements across all codebooks in a setup header.
+/// Real streams use a small fraction of this; it bounds the memory a crafted header can request.
+const MAX_TOTAL_VQ_ELEMENTS: usize = 16 * 1024 * 1024;
+
 fn read_codebooks(bs: &mut BitReaderRtl<'_>) -> Result<Vec<VorbisCodebook>> {
     let count = bs.read_bits_leq32(8)? + 1;
-    (0..count).map(|_| VorbisCodebook::read(bs)).collect()
+    let mut total_vq_elements = 0usize;
+
+    (0..count)
+        .map(|_| {
+            let codebook = VorbisCodebook::read(bs)?;
+
+            total_vq_elements = total_vq_elements.saturating_add(codebook.vq_len());
+
+            if total_vq_elements > MAX_TOTAL_VQ_ELEMENTS {
+                return decode_error("vorbis: codebooks are too large (report this)");
+            }
+
+            Ok(codebook)
+        })
+        .collect()
 }
 
 fn read_time_domain_transforms(bs: &mut BitReaderRtl<'_>) -> Result<()> {
@@ -550,7 +573,7 @@ fn read_time_domain_transforms(bs: &mut BitReaderRtl<'_>) -> Result<()> {
     for _ in 0..count {
         // All these values are placeholders and must be 0.
         if bs.read_bits_leq32(16)? != 0 {
-            return decode_error("vorbis: invalid time domain tranform");
+            return decode_error("vorbis: invalid time domain transform");
         }
     }
 
@@ -561,7 +584,7 @@ fn read_floors(
     bs: &mut BitReaderRtl<'_>,
     bs0_exp: u8,
     bs1_exp: u8,
-    max_codebook: u8,
+    max_codebook: usize,
 ) -> Result<Vec<Box<dyn Floor>>> {
     let count = bs.read_bits_leq32(6)? + 1;
     (0..count).map(|_| read_floor(bs, bs0_exp, bs1_exp, max_codebook)).collect()
@@ -571,7 +594,7 @@ fn read_floor(
     bs: &mut BitReaderRtl<'_>,
     bs0_exp: u8,
     bs1_exp: u8,
-    max_codebook: u8,
+    max_codebook: usize,
 ) -> Result<Box<dyn Floor>> {
     let floor_type = bs.read_bits_leq32(16)?;
 
@@ -582,12 +605,12 @@ fn read_floor(
     }
 }
 
-fn read_residues(bs: &mut BitReaderRtl<'_>, max_codebook: u8) -> Result<Vec<Residue>> {
+fn read_residues(bs: &mut BitReaderRtl<'_>, max_codebook: usize) -> Result<Vec<Residue>> {
     let count = bs.read_bits_leq32(6)? + 1;
     (0..count).map(|_| read_residue(bs, max_codebook)).collect()
 }
 
-fn read_residue(bs: &mut BitReaderRtl<'_>, max_codebook: u8) -> Result<Residue> {
+fn read_residue(bs: &mut BitReaderRtl<'_>, max_codebook: usize) -> Result<Residue> {
     let residue_type = bs.read_bits_leq32(16)? as u16;
 
     match residue_type {
@@ -787,4 +810,159 @@ fn map_vorbis_channel(num_channels: u8, ch: usize) -> usize {
     };
 
     usize::from(mapped_ch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Appends `num_bits` of `value` to `bits` in Vorbis (LSb-first) order.
+    fn push_bits(bits: &mut Vec<bool>, value: u64, num_bits: u32) {
+        bits.extend((0..num_bits).map(|i| (value >> i) & 1 == 1));
+    }
+
+    #[test]
+    fn verify_setup_padding_bits_not_reported() {
+        for bits in 0..8 {
+            assert!(!has_unparsed_setup_bytes(bits));
+        }
+        assert!(has_unparsed_setup_bytes(8));
+    }
+
+    #[test]
+    fn verify_read_codebooks_bounds_total_vq_size() {
+        // Each codebook is a fully-specified, length-ordered codebook of 128K entries with 32
+        // dimensions and a type 1 lookup table (4M elements) described by only a few bits.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 4, 8);
+
+        for _ in 0..5 {
+            push_bits(&mut bits, 0x564342, 24);
+            push_bits(&mut bits, 32, 16);
+            push_bits(&mut bits, 128 * 1024, 24);
+            push_bits(&mut bits, 1, 1);
+            push_bits(&mut bits, 16, 5);
+            push_bits(&mut bits, 128 * 1024, 18);
+            push_bits(&mut bits, 1, 4);
+            push_bits(&mut bits, 0, 32);
+            push_bits(&mut bits, 0, 32);
+            push_bits(&mut bits, 0, 4);
+            push_bits(&mut bits, 0, 1);
+            push_bits(&mut bits, 0, 1);
+        }
+
+        let mut buf = vec![0u8; bits.len().div_ceil(8)];
+        for (i, _) in bits.iter().enumerate().filter(|(_, b)| **b) {
+            buf[i / 8] |= 1 << (i % 8);
+        }
+
+        let mut bs = BitReaderRtl::new(&buf);
+        assert!(read_codebooks(&mut bs).is_err());
+    }
+
+    fn to_bytes(bits: &[bool]) -> Vec<u8> {
+        let mut buf = vec![0u8; bits.len().div_ceil(8) + 8];
+        for (i, _) in bits.iter().enumerate().filter(|(_, b)| **b) {
+            buf[i / 8] |= 1 << (i % 8);
+        }
+        buf
+    }
+
+    #[test]
+    fn verify_floor1_rejects_x_equal_to_implicit_zero() {
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 1, 5); // partitions
+        push_bits(&mut bits, 0, 4); // class 0
+        push_bits(&mut bits, 0, 3); // dimensions - 1
+        push_bits(&mut bits, 0, 2); // subclass bits
+        push_bits(&mut bits, 0, 8); // subbook
+        push_bits(&mut bits, 0, 2); // multiplier
+        push_bits(&mut bits, 4, 4); // rangebits
+        push_bits(&mut bits, 0, 4); // x == implicit 0
+        let buf = to_bytes(&bits);
+        assert!(floor::Floor1::try_read(&mut BitReaderRtl::new(&buf), 1).is_err());
+    }
+
+    #[test]
+    fn verify_codebook_rejects_length_over_32() {
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 8); // 1 codebook
+        push_bits(&mut bits, 0x564342, 24);
+        push_bits(&mut bits, 1, 16);
+        push_bits(&mut bits, 4, 24);
+        push_bits(&mut bits, 1, 1); // ordered
+        push_bits(&mut bits, 31, 5); // start length 32
+        push_bits(&mut bits, 0, 3); // no entries of length 32, next length is 33
+        push_bits(&mut bits, 0, 3);
+        let buf = to_bytes(&bits);
+        assert!(read_codebooks(&mut BitReaderRtl::new(&buf)).is_err());
+    }
+
+    #[test]
+    fn verify_floor0_rejects_book_index_out_of_list() {
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 1, 8); // order
+        push_bits(&mut bits, 1000, 16); // rate
+        push_bits(&mut bits, 10, 16); // bark map size
+        push_bits(&mut bits, 1, 6); // amplitude bits
+        push_bits(&mut bits, 0, 8); // amplitude offset
+        push_bits(&mut bits, 15, 4); // 16 books
+        for _ in 0..16 {
+            push_bits(&mut bits, 0, 8);
+        }
+        let buf = to_bytes(&bits);
+        let mut br = BitReaderRtl::new(&buf);
+        let mut floor = floor::Floor0::try_read(&mut br, 8, 11, 1).unwrap();
+
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 1, 1); // amplitude
+        push_bits(&mut bits, 16, 5); // book index 16 of 16
+        let buf = to_bytes(&bits);
+        assert!(floor.read_channel(&mut BitReaderRtl::new(&buf), &[]).is_err());
+    }
+
+    #[test]
+    fn verify_256_codebooks_are_addressable() {
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 1, 5);
+        push_bits(&mut bits, 0, 4);
+        push_bits(&mut bits, 0, 3);
+        push_bits(&mut bits, 1, 2); // 2 subclasses
+        push_bits(&mut bits, 255, 8); // masterbook
+        push_bits(&mut bits, 0, 16);
+        push_bits(&mut bits, 0, 2);
+        push_bits(&mut bits, 4, 4);
+        push_bits(&mut bits, 5, 4);
+        let buf = to_bytes(&bits);
+        assert!(floor::Floor1::try_read(&mut BitReaderRtl::new(&buf), 256).is_ok());
+        assert!(floor::Floor1::try_read(&mut BitReaderRtl::new(&buf), 255).is_err());
+
+        // Residue classbook 255.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 24);
+        push_bits(&mut bits, 0, 24);
+        push_bits(&mut bits, 0, 24);
+        push_bits(&mut bits, 0, 6);
+        push_bits(&mut bits, 255, 8);
+        push_bits(&mut bits, 0, 4);
+        let buf = to_bytes(&bits);
+        assert!(residue::Residue::try_read(&mut BitReaderRtl::new(&buf), 0, 256).is_ok());
+        assert!(residue::Residue::try_read(&mut BitReaderRtl::new(&buf), 0, 255).is_err());
+    }
+
+    #[test]
+    fn verify_residue_accepts_book_zero() {
+        // Vorbis I spec 8.6.1: book 0 is a valid residue VQ book.
+        let mut bits = Vec::new();
+        push_bits(&mut bits, 0, 24);
+        push_bits(&mut bits, 0, 24);
+        push_bits(&mut bits, 0, 24);
+        push_bits(&mut bits, 0, 6);
+        push_bits(&mut bits, 0, 8); // classbook
+        push_bits(&mut bits, 1, 3); // book 0 used
+        push_bits(&mut bits, 0, 1);
+        push_bits(&mut bits, 0, 8); // book 0
+        let buf = to_bytes(&bits);
+        assert!(residue::Residue::try_read(&mut BitReaderRtl::new(&buf), 0, 1).is_ok());
+    }
 }

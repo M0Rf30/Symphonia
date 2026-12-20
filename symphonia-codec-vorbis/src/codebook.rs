@@ -232,7 +232,7 @@ impl VorbisCodebook {
 
         // The codebook dimensions cannot be 0 for VQ codebooks.
         if codebook_dimensions == 0 {
-            return decode_error("vorbis: codebook dimenion cannot be 0");
+            return decode_error("vorbis: codebook dimension cannot be 0");
         }
 
         // Limit the size of codebooks to something reasonable. This limits should never be seen in
@@ -296,6 +296,11 @@ impl VorbisCodebook {
                 else {
                     0
                 };
+
+                // Codeword lengths are limited to 32 bits.
+                if cur_len > 32 {
+                    return decode_error("vorbis: invalid codebook, codeword length > 32");
+                }
 
                 let num = bs.read_bits_leq32(num_bits)?;
 
@@ -415,6 +420,11 @@ impl VorbisCodebook {
         }
     }
 
+    /// The number of elements in the VQ lookup table, or 0 for a scalar codebook.
+    pub fn vq_len(&self) -> usize {
+        self.vq_vec.as_ref().map_or(0, Vec::len)
+    }
+
     #[inline(always)]
     pub fn dimensions(&self) -> u16 {
         self.dimensions
@@ -440,14 +450,9 @@ mod tests {
 
         // If dimensions is 0, then the only acceptable value for entries is 0 because 0 ^ 0 = 1.
         if dimensions > 0 {
-            loop {
-                // Since entries is 24-bit, an overflow of u32 will by definition exceed the number
-                // of entries.
-                let Some(x_pow) = x.checked_pow(u32::from(dimensions))
-                else {
-                    break;
-                };
-
+            // Since entries is 24-bit, an overflow of u32 will by definition exceed the number of
+            // entries.
+            while let Some(x_pow) = x.checked_pow(u32::from(dimensions)) {
                 if x_pow > entries {
                     break;
                 }
