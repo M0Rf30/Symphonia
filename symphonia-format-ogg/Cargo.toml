@@ -1,6 +1,6 @@
 [package]
 name = "symphonia-format-ogg"
-description = "Pure Rust OGG demuxer (a part of project Symphonia)."
+description = "Pure Rust OGG demuxer and minimal page writer (a part of project Symphonia)."
 authors = ["Philip Deljanov <philip.deljanov@gmail.com>"]
 readme = "README.md"
 categories = ["multimedia", "multimedia::audio", "multimedia::encoding"]
@@ -14,14 +14,17 @@ version.workspace = true
 
 [dependencies]
 log = { workspace = true }
-symphonia-core = { version = "0.6.1", path = "../symphonia-core" }
-symphonia-common = { version = "0.6.1", path = "../symphonia-common" }
+symphonia-core = { workspace = true }
+symphonia-common = { workspace = true }
 
 [dependencies.symphonia-metadata]
-version = "0.6.1"
-path = "../symphonia-metadata"
-default-features = false
+workspace = true
 features = ["vorbis"]
+
+[features]
+default = []
+# A minimal Ogg page writer (`symphonia_format_ogg::writer`).
+writer = []
 
 [lints]
 workspace = true

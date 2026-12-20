@@ -9,10 +9,16 @@ use super::common::SideData;
 
 use symphonia_core::errors::Result;
 use symphonia_core::formats::Track;
+use symphonia_core::io::BufReader;
+use symphonia_core::meta::MetadataBuilder;
 use symphonia_core::units::{Duration, Timestamp};
+use symphonia_metadata::embedded::vorbis::{VORBIS_COMMENT_METADATA_INFO, read_vorbis_comment};
 
+mod celt;
 mod flac;
 mod opus;
+mod pcm;
+mod speex;
 mod vorbis;
 
 /// Detect a `Mapper` for a logical stream given the identification packet of the stream.
@@ -20,6 +26,9 @@ pub fn detect(serial: u32, buf: &[u8]) -> Result<Option<Box<dyn Mapper>>> {
     let mapper = flac::detect(serial, buf)?
         .or(vorbis::detect(serial, buf)?)
         .or(opus::detect(serial, buf)?)
+        .or(speex::detect(serial, buf)?)
+        .or(celt::detect(serial, buf)?)
+        .or(pcm::detect(serial, buf)?)
         .or_else(make_null_mapper);
 
     Ok(mapper)
@@ -59,8 +68,17 @@ pub trait Mapper: Send + Sync {
     /// If the stream is not ready then the track may be incomplete.
     fn track_mut(&mut self) -> &mut Track;
 
-    /// Convert an absolute granular position to a timestamp.
-    fn absgp_to_ts(&self, absgp: u64) -> Timestamp {
+    /// Soft-reset the mapper after seeking to the very first bitstream page of the logical
+    /// stream. Codecs that signal a start-of-stream discard (e.g. Opus pre-skip) must re-arm it
+    /// here since, unlike for any other seek, the stream really does start over.
+    fn reset_at_start(&mut self) {
+        self.reset();
+    }
+
+    /// Convert the absolute granular position of a page to a timestamp. `is_last_page` is true
+    /// if the page ends the logical stream (some codecs define the granule position of the last
+    /// page differently from all others).
+    fn absgp_to_ts(&self, absgp: u64, _is_last_page: bool) -> Timestamp {
         Timestamp::from(absgp as i64)
     }
 
@@ -80,6 +98,19 @@ pub trait Mapper: Send + Sync {
     fn is_ready(&self) -> bool {
         true
     }
+}
+
+/// Map the comment packet of a stream whose comment is a bare Vorbis comment: no signature, no
+/// framing bit (Speex, CELT, OggPCM).
+fn read_bare_comment(packet: &[u8]) -> Result<MapResult> {
+    let mut builder = MetadataBuilder::new(VORBIS_COMMENT_METADATA_INFO);
+    let mut side_data = Default::default();
+
+    read_vorbis_comment(&mut BufReader::new(packet), &mut builder, &mut side_data)?;
+
+    let rev = builder.build();
+
+    Ok(MapResult::SideData { data: SideData::Metadata { rev, side_data } })
 }
 
 fn make_null_mapper() -> Option<Box<dyn Mapper>> {

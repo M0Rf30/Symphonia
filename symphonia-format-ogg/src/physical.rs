@@ -36,7 +36,7 @@ pub fn probe_stream_start(
         return Ok(());
     }
 
-    // Scope the reader the prevent overruning the seekback region.
+    // Scope the reader the prevent overrunning the seekback region.
     let mut scoped_reader =
         ScopedStream::new(reader, OGG_PAGE_MAX_SIZE as u64 - (original_pos - byte_range_start));
 
@@ -154,7 +154,15 @@ pub fn probe_stream_end(
 
         pages.next_page(reader)?;
 
-        scan_stream_end(reader, pages, streams, end)
+        // The bisection end is not on a page boundary: it is a position before the first page that
+        // does not belong to the stream. The last page of the stream may therefore extend past
+        // it. Allow for one maximum size page, the scan stops at the first foreign page anyway.
+        scan_stream_end(
+            reader,
+            pages,
+            streams,
+            (end + OGG_PAGE_MAX_SIZE as u64).min(byte_range_end),
+        )
     }
     else {
         result

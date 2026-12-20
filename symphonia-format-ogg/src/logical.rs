@@ -80,6 +80,16 @@ impl LogicalStream {
         self.mapper.reset();
     }
 
+    /// Reset the logical stream before reading `first_page_seq` after a seek. If that page is the
+    /// first page of the codec bitstream, the mapper is told that the stream starts over.
+    pub fn reset_for_seek(&mut self, first_page_seq: u32) {
+        self.reset();
+
+        if self.start_bound.is_some_and(|b| b.seq == first_page_seq) {
+            self.mapper.reset_at_start();
+        }
+    }
+
     /// Returns true if the stream is ready.
     pub fn is_ready(&self) -> bool {
         self.mapper.is_ready()
@@ -207,7 +217,7 @@ impl LogicalStream {
         if num_prev_packets < self.packets.len() {
             // The page's timestamp is one past the last valid frame in the last completed packet
             // in this page.
-            let page_end_ts = self.mapper.absgp_to_ts(page.header.absgp);
+            let page_end_ts = self.mapper.absgp_to_ts(page.header.absgp, page.header.is_last_page);
 
             // Update previous page information with the timestamp.
             let prev_page = self
@@ -281,11 +291,24 @@ impl LogicalStream {
 
             for packet in self.packets.iter_mut().skip(num_prev_packets) {
                 packet.pts = next_pkt_pts;
+                // For audio, the decode timestamp is the same as the presentation timestamp.
+                packet.dts = next_pkt_pts;
 
                 // The packet's duration is populated with the packet's decoded duration (includes
                 // delay and padding). Calculate the next packet's PTS. This is also the end PTS of
                 // the current packet.
                 next_pkt_pts = next_pkt_pts.saturating_add(packet.dur);
+
+                // The media begins at timestamp 0. If the granule position of the first page is
+                // smaller than the duration of the packets that complete on it, the leading
+                // frames of the stream have negative timestamps and are not part of the media.
+                // This is how the Vorbis I specification and libvorbisfile treat such a stream
+                // (e.g. a stream cut with its encoder delay trimmed). Discard all of them, not
+                // only the frames the codec itself discards at the start.
+                if packet.pts.is_negative() {
+                    let negative = packet.pts.get().unsigned_abs().min(packet.dur.get());
+                    packet.trim_start = packet.trim_start.max(Duration::new(negative));
+                }
 
                 // Remove the start trim from the packet's duration. The start trim was populated
                 // earlier.
@@ -303,6 +326,12 @@ impl LogicalStream {
         }
 
         Ok(side_data)
+    }
+
+    /// Returns true if the logical stream has buffered the start of a packet that has not yet
+    /// completed.
+    pub fn has_partial_packet(&self) -> bool {
+        self.part_len > 0
     }
 
     /// Returns true if the logical stream has packets buffered.
@@ -333,6 +362,16 @@ impl LogicalStream {
             return;
         }
 
+        // The first packet that completes on a continuation page began on an earlier page, so its
+        // duration cannot be determined from this page alone (packets larger than a page, e.g.
+        // FLAC frames of high sample rate or channel count). Without the duration, the start of
+        // the page is unknown; leave the start bound unset and let the stream start at the
+        // default.
+        if page.header.is_continuation && page.num_packets() > 0 {
+            debug!("start page begins with a partial packet");
+            return;
+        }
+
         let mut parser = match self.mapper.make_parser() {
             Some(parser) => parser,
             _ => {
@@ -360,7 +399,7 @@ impl LogicalStream {
         }
 
         // Map the absolute granule position to a timestamp.
-        let page_end_ts = self.mapper.absgp_to_ts(page.header.absgp);
+        let page_end_ts = self.mapper.absgp_to_ts(page.header.absgp, page.header.is_last_page);
 
         // For single page streams, the first page is also the last page. If the page is
         // explicitly marked as the last page, then we assume the stream starts and ends on the
@@ -388,8 +427,17 @@ impl LogicalStream {
 
         track.with_start_ts(bound.ts);
 
-        if bound.discard > Duration::ZERO {
-            track.with_delay(bound.discard.get() as u32);
+        // All frames before timestamp 0 are delay. This is more than what the codec discards if
+        // the first granule position is smaller than the duration of the first packets.
+        let delay = if bound.ts.is_negative() {
+            bound.discard.max(Duration::new(bound.ts.get().unsigned_abs()))
+        }
+        else {
+            bound.discard
+        };
+
+        if delay > Duration::ZERO {
+            track.with_delay(u32::try_from(delay.get()).unwrap_or(u32::MAX));
         }
 
         // Update start bound.
@@ -428,7 +476,21 @@ impl LogicalStream {
         // doesn't have a duration of 0 due to lapping on some codecs.
         let mut total_pkt_dur = Duration::ZERO;
 
-        for buf in page.packets() {
+        // A page without a granule position (-1) has no completed packet, nothing to inspect.
+        if page.header.absgp == u64::MAX {
+            return;
+        }
+
+        // The first packet of a continuation page is the tail of a packet that began on an
+        // earlier page. It cannot be parsed, and the page duration is therefore unknown.
+        let mut packets = page.packets();
+        let partial_first = page.header.is_continuation && page.num_packets() > 0;
+
+        if partial_first {
+            packets.next();
+        }
+
+        for buf in packets {
             let (pkt_dur, _) = parser.parse_next_packet_dur(buf);
 
             // On overflow it will be impossible to determine the end bound.
@@ -439,20 +501,26 @@ impl LogicalStream {
         }
 
         // Map the absolute granule position to a timestamp.
-        let page_end_ts = self.mapper.absgp_to_ts(page.header.absgp);
+        let stated_end_ts = self.mapper.absgp_to_ts(page.header.absgp, page.header.is_last_page);
 
-        // The end delay can only be determined if this is the last page, and the timstamp of the
+        // The end delay can only be determined if this is the last page, and the timestamp of the
         // second last page is known, or this is the only page of the stream.
-        let end_delay = if page.header.is_last_page {
+        let (page_end_ts, end_delay) = if page.header.is_last_page && !partial_first {
             if let Some(last_bound) = &state.bound {
                 // The actual ending timestamp of the decoded data is the timestamp of the previous
-                // page plus the decoded duration of this page. Subtract the stated page end
-                // timestamp to determine the padding. On overflow, it'll be impossible to determine
-                // the end delay, so force it to be 0.
-                last_bound
-                    .ts
-                    .checked_add(total_pkt_dur)
-                    .map(|actual_page_end_ts| actual_page_end_ts.abs_delta(page_end_ts))
+                // page plus the decoded duration of this page. The excess over the stated page end
+                // timestamp is padding. A stated end beyond the decoded data (e.g. a Speex stream
+                // whose muxer did not flush the encoder) cannot be reached: the stream ends with
+                // its data. On overflow, it'll be impossible to determine the end delay.
+                match last_bound.ts.checked_add(total_pkt_dur) {
+                    Some(actual_end_ts) if actual_end_ts < stated_end_ts => {
+                        (actual_end_ts, Some(Duration::ZERO))
+                    }
+                    Some(actual_end_ts) => {
+                        (stated_end_ts, Some(actual_end_ts.abs_delta(stated_end_ts)))
+                    }
+                    None => (stated_end_ts, None),
+                }
             }
             else if self.start_bound.is_some_and(|b| b.seq == page.header.sequence) {
                 // The start and end page is the same page. The end delay is the amount of excess
@@ -463,26 +531,28 @@ impl LogicalStream {
 
                 // The page end timestamp does not include delay or padding. Therefore, it is also
                 // the duration of valid content assuming it is non-negative.
-                let valid = page_end_ts.duration_from(Timestamp::ZERO);
+                let valid = stated_end_ts.duration_from(Timestamp::ZERO);
 
                 // The amount of valid content plus padding.
                 let valid_and_padding = total_pkt_dur.checked_sub(delay);
 
                 // Take the valid duration from the valid and padding duration to yield the end
                 // padding.
-                valid_and_padding
+                let padding = valid_and_padding
                     .zip(valid)
-                    .and_then(|(valid_and_padding, valid)| valid_and_padding.checked_sub(valid))
+                    .and_then(|(valid_and_padding, valid)| valid_and_padding.checked_sub(valid));
+
+                (stated_end_ts, padding)
             }
             else {
                 // Don't have the timestamp of the previous page so it is not possible to
                 // calculate the end delay.
-                None
+                (stated_end_ts, None)
             }
         }
         else {
             // Only the last page can have an end delay.
-            None
+            (stated_end_ts, None)
         };
 
         let bound = Bound {
@@ -494,16 +564,17 @@ impl LogicalStream {
 
         // If this is the last page, update the codec parameters.
         if page.header.is_last_page {
-            // TODO: What if this is negative?
-            // TODO: Bounds are in timestamp units, not number of frames. Fix this up because it
-            // only works for audio codecs.
-            let num_frames = bound.ts.get() as u64;
+            // Bounds are timestamps in granule units. Every mapper is an audio mapper whose
+            // granule position counts samples at the track's sample rate, so they are frames.
+            let num_frames = u64::try_from(bound.ts.get()).ok();
             let num_padding_frames = bound.discard.get() as u32;
 
             let track = self.mapper.track_mut();
 
-            track.with_num_frames(num_frames);
-            track.with_duration(Duration::from(num_frames));
+            if let Some(num_frames) = num_frames {
+                track.with_num_frames(num_frames);
+                track.with_duration(Duration::from(num_frames));
+            }
 
             if num_padding_frames > 0 {
                 track.with_padding(num_padding_frames);
@@ -517,13 +588,27 @@ impl LogicalStream {
     }
 
     /// Examine a page in isolation and return the start and end timestamps as a tuple.
-    pub fn inspect_page(&mut self, page: &Page<'_>) -> (Timestamp, Timestamp) {
+    ///
+    /// Returns `None` for a page without a granule position (no packet completes on it). If the
+    /// page begins with the tail of a packet from an earlier page, that packet's duration is
+    /// unknown and ignored, which can only overestimate the start timestamp.
+    pub fn inspect_page(&mut self, page: &Page<'_>) -> Option<(Timestamp, Timestamp)> {
+        if page.header.absgp == u64::MAX {
+            return None;
+        }
+
         // Get the cumulative duration of all packets within this page.
         let mut total_pkt_dur = Duration::ZERO;
         let mut total_pkt_discard = Duration::ZERO;
 
         if let Some(mut parser) = self.mapper.make_parser() {
-            for buf in page.packets() {
+            let mut packets = page.packets();
+
+            if page.header.is_continuation && page.num_packets() > 0 {
+                packets.next();
+            }
+
+            for buf in packets {
                 let (pkt_dur, pkt_discard) = parser.parse_next_packet_dur(buf);
 
                 total_pkt_dur = total_pkt_dur.saturating_add(pkt_dur);
@@ -531,7 +616,7 @@ impl LogicalStream {
             }
         }
 
-        let page_end_ts = self.mapper.absgp_to_ts(page.header.absgp);
+        let page_end_ts = self.mapper.absgp_to_ts(page.header.absgp, page.header.is_last_page);
 
         // Map the absolute granule position to a timestamp.
         let page_start_ts_raw = page_end_ts.saturating_sub(total_pkt_dur);
@@ -550,7 +635,7 @@ impl LogicalStream {
             None => page_start_ts_raw,
         };
 
-        (page_start_ts, page_end_ts)
+        Some((page_start_ts, page_end_ts))
     }
 
     /// Returns true if the stream is only a single page.
@@ -580,17 +665,14 @@ impl LogicalStream {
             Box::from(packet_buf)
         }
         else {
-            let mut buf = vec![0u8; self.part_len + packet_buf.len()];
-
-            // Split packet buffer into two portions: saved and new.
-            let (vec0, vec1) = buf.split_at_mut(self.part_len);
+            let mut buf = Vec::with_capacity(self.part_len + packet_buf.len());
 
             // Copy and consume the saved partial packet.
-            vec0.copy_from_slice(&self.part_buf[..self.part_len]);
+            buf.extend_from_slice(&self.part_buf[..self.part_len]);
             self.part_len = 0;
 
             // Read the remainder of the partial packet from the page.
-            vec1.copy_from_slice(packet_buf);
+            buf.extend_from_slice(packet_buf);
 
             buf.into_boxed_slice()
         }
