@@ -406,12 +406,23 @@ impl PacketParser {
     where
         B: ReadBytes + SeekBuffered,
     {
+        // Bound the read by the declared maximum frame size when known (pdeljanov/Symphonia#663),
+        // never exceeding the largest valid FLAC frame.
+        let declared_max = self.builder.get_max_frame_size().min(FLAC_MAX_FRAME_SIZE);
+        let mut max_read_size = declared_max + FLAC_MAX_FRAME_HEADER_SIZE;
+
+        // Whether a plausible header was rejected during the scan, and whether the bound was
+        // already extended once past the declared maximum.
+        let mut rejected_header = false;
+        let mut extended = false;
+
         // The initial number of bytes to read.
         //
         // For this we use the average frame size clamped to a reasonable size with an added bias of
         // the maximum frame header size so that if the frame size is constant we don't do a second
         // read to synchronize to the next frame header.
-        let init_read_size = avg_frame_size.clamp(1024, 32768) + FLAC_MAX_FRAME_HEADER_SIZE;
+        let init_read_size =
+            (avg_frame_size.clamp(1024, 32768) + FLAC_MAX_FRAME_HEADER_SIZE).min(max_read_size);
 
         // Scratch buffer in which the fragment will be read. Only the newly grown portion is
         // zeroed.
@@ -467,6 +478,10 @@ impl PacketParser {
                             break 'found size;
                         }
                     }
+
+                    // A plausible header was rejected (bad header or strict check): the buffered
+                    // bytes contain false syncs.
+                    rejected_header = true;
                 }
 
                 // Continue scanning one byte after the false-positive preamble.
@@ -476,14 +491,23 @@ impl PacketParser {
             // If enough data has been read such even a FLAC frame of the maximum size should've
             // been fully read, and the header for the next frame found, then synchronization has
             // been lost.
-            if end >= FLAC_MAX_FRAME_SIZE + FLAC_MAX_FRAME_HEADER_SIZE {
-                self.scratch = buf;
-                return Ok(None);
+            if end >= max_read_size {
+                // If no header was rejected, the frame is simply incomplete at the declared bound,
+                // which may understate the maximum: extend once to the FLAC maximum and keep
+                // scanning. With a rejected header the bytes are junk, so resync instead of
+                // buffering up to the FLAC maximum.
+                if rejected_header || extended || declared_max >= FLAC_MAX_FRAME_SIZE {
+                    self.scratch = buf;
+                    return Ok(None);
+                }
+
+                extended = true;
+                max_read_size = FLAC_MAX_FRAME_SIZE + FLAC_MAX_FRAME_HEADER_SIZE;
             }
 
             // Calculate the required buffer size after reading a new 1kB chunk of data, and grow
             // the buffer if necessary.
-            let next_read_end = end + 1024;
+            let next_read_end = (end + 1024).min(max_read_size);
 
             if next_read_end > buf.len() {
                 buf.resize(next_read_end, 0);
@@ -792,10 +816,58 @@ fn scan_for_sync_preamble(buf: &[u8]) -> Option<(usize, u16)> {
 
 #[cfg(test)]
 mod tests {
-    use symphonia_core::checksum::Crc16Ansi;
-    use symphonia_core::io::Monitor;
+    use std::io::Cursor;
 
-    use super::{Fragment, PacketBuilder, len_without_trailing_tag};
+    use symphonia_common::xiph::audio::flac::StreamInfo;
+    use symphonia_core::checksum::{Crc8Ccitt, Crc16Ansi};
+    use symphonia_core::io::{MediaSourceStream, Monitor, ReadBytes};
+
+    use super::{Fragment, PacketBuilder, PacketParser, len_without_trailing_tag};
+    use crate::frame::FLAC_MAX_FRAME_HEADER_SIZE;
+
+    // Zero-filled junk with one plausible frame header at offset 16. The header parses but its
+    // sample rate never matches the default stream info, so the strict header check rejects it
+    // and the fragment scan keeps buffering.
+    fn junk_input(len: usize) -> Vec<u8> {
+        let mut data = vec![0; len];
+
+        let header = [0xff, 0xf8, 0x14, 0x08, 0x01];
+        data[16..21].copy_from_slice(&header);
+
+        let mut crc8 = Crc8Ccitt::new(0);
+        crc8.process_buf_bytes(&header);
+        data[21] = crc8.crc();
+
+        data
+    }
+
+    fn reader(data: Vec<u8>) -> MediaSourceStream<'static> {
+        MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default())
+    }
+
+    #[test]
+    fn fragment_read_stops_at_streaminfo_max_frame_size() {
+        let mut parser = PacketParser::default();
+        parser.reset(StreamInfo { frame_byte_len_max: 64, ..Default::default() });
+
+        let mut reader = reader(junk_input(8192));
+
+        let fragment = parser.try_read_fragment(&mut reader, 0).unwrap();
+
+        assert!(fragment.is_none());
+        // The rejected header in the junk latches, so no extension past the bound.
+        assert_eq!(reader.pos(), 64 + FLAC_MAX_FRAME_HEADER_SIZE as u64);
+    }
+
+    #[test]
+    fn fragment_read_without_streaminfo_max_reads_to_eof() {
+        let mut parser = PacketParser::default();
+        let mut reader = reader(junk_input(200));
+
+        let fragment = parser.try_read_fragment(&mut reader, 0).unwrap();
+
+        assert_eq!(fragment.unwrap().data.len(), 200);
+    }
 
     /// Build a synthetic frame: arbitrary content followed by its CRC-16 footer, exactly as a real
     /// FLAC frame ends.
