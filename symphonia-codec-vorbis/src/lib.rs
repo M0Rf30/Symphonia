@@ -41,7 +41,7 @@ mod floor;
 mod residue;
 mod window;
 
-use codebook::VorbisCodebook;
+use codebook::{CodebookBudget, VorbisCodebook};
 use common::*;
 use dsp::*;
 use floor::*;
@@ -551,10 +551,11 @@ const MAX_TOTAL_VQ_ELEMENTS: usize = 16 * 1024 * 1024;
 fn read_codebooks(bs: &mut BitReaderRtl<'_>) -> Result<Vec<VorbisCodebook>> {
     let count = bs.read_bits_leq32(8)? + 1;
     let mut total_vq_elements = 0usize;
+    let mut budget = CodebookBudget::new();
 
     (0..count)
         .map(|_| {
-            let codebook = VorbisCodebook::read(bs)?;
+            let codebook = VorbisCodebook::read(bs, &mut budget)?;
 
             total_vq_elements = total_vq_elements.saturating_add(codebook.vq_len());
 
