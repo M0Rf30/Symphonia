@@ -19,8 +19,8 @@ use symphonia_core::codecs::audio::well_known::{
     CODEC_ID_ADPCM_IMA_DK3, CODEC_ID_ADPCM_IMA_DK4, CODEC_ID_ADPCM_IMA_OKI, CODEC_ID_ADPCM_IMA_QT,
     CODEC_ID_ADPCM_IMA_WAV, CODEC_ID_ADPCM_IMA_WS, CODEC_ID_ADPCM_IMA_XBOX, CODEC_ID_ADPCM_MS,
     CODEC_ID_ADPCM_YAMAHA, CODEC_ID_GSM, CODEC_ID_GSM_MS, CODEC_ID_MACE3, CODEC_ID_MACE6,
-    CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64BE, CODEC_ID_PCM_F64LE,
-    CODEC_ID_TRUESPEECH,
+    CODEC_ID_PCM_ALAW, CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64BE,
+    CODEC_ID_PCM_F64LE, CODEC_ID_PCM_MULAW, CODEC_ID_TRUESPEECH,
 };
 use symphonia_core::codecs::audio::well_known::{
     CODEC_ID_ATRAC3, CODEC_ID_ATRAC3PLUS, CODEC_ID_ATRAC9,
@@ -821,11 +821,16 @@ pub fn append_format_params(
             codec_params.for_codec(ieee.codec).with_channels(ieee.channels);
         }
         FormatData::Extensible(ext) => {
-            codec_params
-                .for_codec(ext.codec)
-                .with_bits_per_coded_sample(u32::from(ext.valid_bits_per_sample))
-                .with_bits_per_sample(u32::from(ext.valid_bits_per_sample))
-                .with_channels(ext.channels);
+            codec_params.for_codec(ext.codec).with_channels(ext.channels);
+
+            // A-law and mu-law samples are coded with 8 bits, but decode to 16-bit samples. As for
+            // the non-extensible A-law and mu-law formats, leave the bits per sample unset
+            // (pdeljanov/Symphonia#628).
+            if ext.codec != CODEC_ID_PCM_ALAW && ext.codec != CODEC_ID_PCM_MULAW {
+                codec_params
+                    .with_bits_per_coded_sample(u32::from(ext.valid_bits_per_sample))
+                    .with_bits_per_sample(u32::from(ext.valid_bits_per_sample));
+            }
         }
         FormatData::ALaw(alaw) => {
             codec_params.for_codec(alaw.codec).with_channels(alaw.channels);
@@ -876,6 +881,31 @@ mod tests {
     use symphonia_core::audio::Position;
 
     use super::*;
+
+    #[test]
+    fn test_append_format_params_ext_alaw_mulaw() {
+        // WAVE_FORMAT_EXTENSIBLE A-law and mu-law, 8 bits per sample. The codec parameters must not
+        // state 8 bits per decoded sample, or the PCM decoder rejects them.
+        for (tag, codec) in [(0x06, CODEC_ID_PCM_ALAW), (0x07, CODEC_ID_PCM_MULAW)] {
+            let ext = FormatExtensible {
+                bits_per_sample: 8,
+                valid_bits_per_sample: 8,
+                channels: Channels::Positioned(Position::FRONT_CENTER),
+                sub_format_guid: [
+                    tag, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00,
+                    0x38, 0x9b, 0x71,
+                ],
+                codec,
+            };
+
+            let mut codec_params = AudioCodecParameters::new();
+            append_format_params(&mut codec_params, FormatData::Extensible(ext), 8000);
+
+            assert_eq!(codec_params.codec, codec);
+            assert_eq!(codec_params.bits_per_sample, None);
+            assert_eq!(codec_params.bits_per_coded_sample, None);
+        }
+    }
 
     #[test]
     fn verify_unsupported_adpcm_codec_is_an_error() {
