@@ -779,8 +779,14 @@ impl<'s> CafReader<'s> {
                 let frames_per_packet = u64::from(frames_per_packet.get());
 
                 // The total number of frames in the audio data, if the length of the data is known.
-                let total_frames =
-                    self.data_len.map(|len| (len / bytes_per_packet) * frames_per_packet);
+                let total_frames = match self.data_len {
+                    Some(len) => Some(
+                        (len / bytes_per_packet)
+                            .checked_mul(frames_per_packet)
+                            .ok_or(Error::DecodeError("caf: frame count overflow"))?,
+                    ),
+                    None => None,
+                };
 
                 if frames_per_packet == 1 {
                     // Uncompressed. Exclude the priming and remainder frames from the audio data.
@@ -807,7 +813,11 @@ impl<'s> CafReader<'s> {
                     }
 
                     self.data_len = match (valid, self.data_len) {
-                        (Some(valid), _) => Some(valid * bytes_per_packet),
+                        (Some(valid), _) => Some(
+                            valid
+                                .checked_mul(bytes_per_packet)
+                                .ok_or(Error::DecodeError("caf: data length overflow"))?,
+                        ),
                         (None, Some(len)) => Some(len - skip),
                         (None, None) => None,
                     };
@@ -1339,6 +1349,13 @@ mod tests {
 
     fn audio_params(reader: &CafReader<'_>) -> AudioCodecParameters {
         reader.tracks()[0].codec_params.as_ref().unwrap().audio().unwrap().clone()
+    }
+
+    #[test]
+    fn verify_frame_count_overflow_is_rejected() {
+        // The frame count (data length / bytes per packet * frames per packet) overflows u64.
+        let file = make_caf(b".mp3", 0, 1, u32::MAX, 2, 0, 1 << 60, &[0; 16]);
+        assert!(open(file).is_err());
     }
 
     #[test]
