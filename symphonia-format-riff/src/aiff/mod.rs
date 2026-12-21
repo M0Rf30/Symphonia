@@ -647,6 +647,20 @@ mod tests {
     }
 
     #[test]
+    fn aifc_common_chunk_trailing_data_is_skipped() {
+        // A producer appends private data after the compression name in COMM.
+        let mut c = comm(1, 4, 16, Some(b"NONE"));
+        c.drain(..8);
+        c.truncate(c.len() - (c.len() & 1));
+        c.extend_from_slice(&[0xaa; 6]);
+
+        let mut reader = open(form(b"AIFC", &[chunk(b"COMM", &c), ssnd(&[1; 8])])).unwrap();
+        assert_eq!(reader.tracks()[0].num_frames, Some(4));
+        let packet = reader.next_packet().unwrap().expect("packet");
+        assert_eq!(&packet.data[..4], &[1; 4]);
+    }
+
+    #[test]
     fn truncated_sound_data_is_playable() {
         let mut bytes = form(b"AIFF", &[comm(1, 100, 16, None), ssnd(&[1; 200])]);
         bytes.truncate(bytes.len() - 100);
