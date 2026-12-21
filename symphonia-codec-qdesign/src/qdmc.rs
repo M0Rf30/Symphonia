@@ -102,7 +102,10 @@ impl Qdmc {
         let frame_size = 1usize << frame_bits;
         let subframe_size = frame_size >> 5;
 
-        let fft_order = p.fft_size.ilog2() as usize + 1;
+        let Some(fft_order) = p.fft_size.checked_ilog2().map(|log| log as usize + 1)
+        else {
+            return decode_error("qdesign: invalid FFT size");
+        };
         if !(7..=9).contains(&fft_order) {
             return unsupported_error("qdesign: unsupported FFT order");
         }

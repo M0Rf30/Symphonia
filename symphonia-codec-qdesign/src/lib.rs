@@ -135,10 +135,13 @@ impl QdesignDecoder {
     }
 
     fn decode_inner(&mut self, packet: &PacketRef<'_>) -> Result<()> {
-        let block_size = self.core.block_size();
-        let blocks = packet.data.len() / block_size;
+        // FFmpeg accepts a zero QDMC block size and then decodes the whole packet as one block.
+        let block_size = match self.core.block_size() {
+            0 => packet.data.len(),
+            size => size,
+        };
 
-        if blocks == 0 {
+        if block_size == 0 || packet.data.len() < block_size {
             return decode_error("qdesign: packet is shorter than a block");
         }
 
