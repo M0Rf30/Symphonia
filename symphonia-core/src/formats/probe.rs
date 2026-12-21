@@ -541,6 +541,10 @@ impl Probe {
     /// Searches the provided `MediaSourceStream` for a container format. Any metadata that is read
     /// during the search will be queued and attached to the `FormatReader` instance once a
     /// container format is found.
+    ///
+    /// While scanning for a marker, an unexpected end of input or exhaustion of the search limit
+    /// returns [`Error::Unsupported`]. Other errors reading the next byte are returned as
+    /// [`Error::IoError`].
     pub fn probe<'s>(
         &self,
         hint: &Hint,
@@ -710,8 +714,16 @@ impl Probe {
         let init_pos = mss.pos();
         let mut count = 0;
 
-        // Scan the stream byte-by-byte. Shifting each byte through a 2-byte window.
-        while let Ok(byte) = mss.read_byte() {
+        // Scan the stream byte-by-byte. Shifting each byte through a 2-byte window. A read error
+        // other than the end of the stream is returned to the caller rather than reported as an
+        // unsupported format (pdeljanov/Symphonia#637).
+        loop {
+            let byte = match mss.read_byte() {
+                Ok(byte) => byte,
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(err) => return Err(Error::IoError(err)),
+            };
+
             win = (win << 8) | u16::from(byte);
 
             count += 1;
@@ -733,7 +745,8 @@ impl Probe {
                                 mss.seek_buffered_rel(-1);
                                 break;
                             }
-                            Err(_) => break,
+                            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                            Err(err) => return Err(Error::IoError(err)),
                         }
                     }
                     let back = run.min(lookback);
@@ -753,7 +766,7 @@ impl Probe {
             // registered marker, then whether a registered marker follows in full. Only then run
             // the reader search.
             if self.filter.may_contain(&win.to_be_bytes())
-                && self.marker_follows(mss, win.to_be_bytes())
+                && self.marker_follows(mss, win.to_be_bytes())?
             {
                 // Re-align the stream to the start of the marker.
                 mss.seek_buffered_rel(-2);
@@ -787,7 +800,7 @@ impl Probe {
     /// This runs at every bloom filter hit, which is every byte of a zero run (due to the MPEG-PS
     /// start code), so it must be cheap: the sorted markers are narrowed one byte at a time, and
     /// most hits are rejected after reading a single byte.
-    fn marker_follows(&self, mss: &mut MediaSourceStream<'_>, prefix: [u8; 2]) -> bool {
+    fn marker_follows(&self, mss: &mut MediaSourceStream<'_>, prefix: [u8; 2]) -> Result<bool> {
         // Markers sharing their first `n` bytes are contiguous in the sorted list, and a marker of
         // length `n` sorts first among them.
         let narrow = |live: &[&'static [u8]], n: usize, byte: u8| {
@@ -800,7 +813,7 @@ impl Probe {
             self.forward_prefixes.binary_search_by_key(&u16::from_be_bytes(prefix), |e| e.0)
         else {
             // A bloom filter false positive, or a prefix of trailing-only markers.
-            return false;
+            return Ok(false);
         };
         let lo = self.forward_prefixes[i].1;
         let hi = self.forward_prefixes.get(i + 1).map_or(self.forward_markers.len(), |e| e.1);
@@ -814,9 +827,10 @@ impl Probe {
                 Some(_) => (),
             }
 
-            let Ok(byte) = mss.read_byte()
-            else {
-                break false;
+            let byte = match mss.read_byte() {
+                Ok(byte) => byte,
+                Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break false,
+                Err(err) => return Err(Error::IoError(err)),
             };
 
             let (lo, hi) = narrow(live, n, byte);
@@ -825,7 +839,7 @@ impl Probe {
         };
 
         mss.seek_buffered_rel(-((n - 2) as isize));
-        found
+        Ok(found)
     }
 
     /// Find the best reader.
@@ -1357,5 +1371,83 @@ mod tests {
 
     // Silence unused-import warnings for items only referenced through the dummy impl.
     #[allow(dead_code)]
+    struct FailingSource {
+        data: &'static [u8],
+        pos: usize,
+    }
+
+    impl std::io::Read for FailingSource {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "source failure",
+                ));
+            }
+            let n = buf.len().min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    fn probe_failing(
+        data: &'static [u8],
+        probe: &Probe,
+    ) -> Result<Box<dyn FormatReader + 'static>> {
+        let source = crate::io::ReadOnlySource::new(FailingSource { data, pos: 0 });
+        probe.probe(
+            &Hint::new(),
+            MediaSourceStream::new(Box::new(source), Default::default()),
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+    }
+
+    #[test]
+    fn probe_returns_source_error() {
+        // The scan loop.
+        match probe_failing(b"", &Probe::new()) {
+            Err(Error::IoError(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+                assert_eq!(err.to_string(), "source failure");
+            }
+            _ => panic!("expected source I/O error"),
+        }
+
+        // While matching the rest of a marker whose prefix was found.
+        let mut probe = Probe::new();
+        probe.register_format::<DummyFormatReader>();
+        assert!(matches!(probe_failing(b"DMY", &probe), Err(Error::IoError(_))));
+    }
+
+    #[test]
+    fn probe_returns_unsupported_at_eof_and_depth_limit() {
+        let mut probe = Probe::new();
+        probe.register_format::<DummyFormatReader>();
+
+        let eof = probe.probe(
+            &Hint::new(),
+            MediaSourceStream::new(Box::new(std::io::Cursor::new(vec![1, 2])), Default::default()),
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        );
+        assert!(matches!(eof, Err(Error::Unsupported(_))));
+
+        let opts = ProbeOptions { max_probe_depth: 2, ..Default::default() };
+        let mut probe = Probe::new_with_options(&opts);
+        probe.register_format::<DummyFormatReader>();
+        let limit = probe.probe(
+            &Hint::new(),
+            MediaSourceStream::new(
+                Box::new(std::io::Cursor::new(b"xxxxDMY1".to_vec())),
+                Default::default(),
+            ),
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        );
+        assert!(matches!(limit, Err(Error::Unsupported(_))));
+    }
+
     fn _assert_metadata_log_type(_: &MetadataLog) {}
 }
