@@ -114,7 +114,9 @@ static EXP2_TABLE: [u8; 256] = [
 
 fn wp_exp2s(log: i32) -> i32 {
     if log < 0 {
-        return -(wp_exp2s(-log));
+        // libwavpack negates in C `int`, so `wp_exp2s(32768) == i32::MIN` (reached from a
+        // log of -32768) wraps to itself instead of overflowing.
+        return wp_exp2s(-log).wrapping_neg();
     }
     let value = (EXP2_TABLE[(log & 0xff) as usize] as u32) | 0x100;
     let shift = log >> 8;
@@ -1869,6 +1871,14 @@ pub fn unpack_samples_v4v5(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_wp_exp2s_of_most_negative_log() {
+        // Found by the `decode_wavpack` fuzz target: an entropy-variable log of -32768.
+        assert_eq!(wp_exp2s(32767), 0x7fc0_0000);
+        assert_eq!(wp_exp2s(-32767), -0x7fc0_0000);
+        assert_eq!(wp_exp2s(-32768), i32::MIN);
+    }
 
     #[test]
     fn verify_read_code_with_32_bit_range() {
